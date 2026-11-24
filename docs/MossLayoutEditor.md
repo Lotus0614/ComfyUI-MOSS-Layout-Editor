@@ -29,8 +29,9 @@ MOSS Layout Editor ── layout ──→ CLIPTextEncode
 - 左侧画布加框、拖动、拉手柄；`Shift` 多选，`Alt` 穿透，`Ctrl+Z` 撤销
 - 点框会在框下方弹出属性窗，填 `caption`（`text` 类型再填 `text`），可加 `tags` 和 `palette` 配色
 - 右侧写 `summary.caption` 和 `summary.palette`
-- 画布大小直接拖**右边 / 下边 / 右下角**，吸附到 32；`Shift` 锁宽高比，`Ctrl` 连 box 一起按轴缩放，
-  左上角一直显示当前尺寸和比例
+- 画布大小点右上角 **调整画布**：进模式后 box 锁住，任意角 / 边都能拖（吸附 32），
+  上方浮窗可选宽高比 + 分辨率；`Shift` 锁比例、`Ctrl` 连 box 一起缩放，
+  改完点 **确定** 才生效，**取消** / `Esc` 还原
 - 「导入」粘现成 JSON，画布自动定（有宽高就用，没有就按 box 推），「复制提示词」拿最终文本
 
 详见同名 `README.md`。

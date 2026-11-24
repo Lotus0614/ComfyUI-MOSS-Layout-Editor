@@ -202,6 +202,78 @@
   white-space: pre;
 }
 
+/* 右上角「调整画布」：进模式后有 8 个手柄 + 上方浮窗 */
+.ml-adjust-btn {
+  position: absolute;
+  right: 10px;
+  top: 8px;
+  z-index: 5;
+  padding: 4px 12px;
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: 12px;
+  color: var(--fg-color, #d8dbe2);
+  background: var(--comfy-menu-bg, #21242c);
+  border: 1px solid var(--border-color, #3f4552);
+  border-radius: 999px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+}
+.ml-adjust-btn:hover {
+  border-color: #3b82f6;
+  background: rgba(59, 130, 246, 0.16);
+}
+
+/* 调整画布时贴在画布上方的浮窗 */
+.ml-sizebar {
+  position: absolute;
+  left: 50%;
+  top: 8px;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  max-width: calc(100% - 20px);
+  padding: 7px 12px;
+  font-size: 11px;
+  color: var(--fg-color, #d8dbe2);
+  background: var(--comfy-menu-bg, #21242c);
+  border: 1px solid #3b82f6;
+  border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+}
+.ml-sizebar-title {
+  font-weight: 600;
+  opacity: 0.9;
+}
+.ml-sizebar-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.ml-sizebar-field > span { opacity: 0.65; }
+.ml-sizebar-field .ml-input { width: 70px; }
+.ml-sizebar-field .ml-select { width: auto; }
+.ml-sizebar-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+.ml-sizebar-check input { width: auto; }
+.ml-sizebar-size {
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(59, 130, 246, 0.16);
+}
+.ml-sizebar .spacer { flex: 1; }
+
 .ml-stage {
   flex: 1;
   min-height: 0;
@@ -282,16 +354,20 @@
 .ml-handle.n, .ml-handle.s { cursor: ns-resize; }
 .ml-handle.e, .ml-handle.w { cursor: ew-resize; }
 
-/* 画布尺寸手柄：画在 box 之上，永远能拖（边长按屏幕像素换算过） */
+/* 画布尺寸手柄：只在「调整画布」模式里出现，8 个角 / 边都能拖（边长按屏幕像素换算过） */
 .ml-canvas-handle {
   fill: rgba(255, 255, 255, 0.92);
   stroke: #3b82f6;
   stroke-width: 2;
   cursor: ew-resize;
 }
-.ml-canvas-handle.s { cursor: ns-resize; }
-.ml-canvas-handle.se { cursor: nwse-resize; }
+.ml-canvas-handle.nw, .ml-canvas-handle.se { cursor: nwse-resize; }
+.ml-canvas-handle.ne, .ml-canvas-handle.sw { cursor: nesw-resize; }
+.ml-canvas-handle.n, .ml-canvas-handle.s { cursor: ns-resize; }
 .ml-canvas-handle:hover { fill: #dbeafe; }
+
+/* 调整画布时 box 只用来对位，不能点 */
+.ml-paper svg.locked .ml-box { cursor: default; }
 
 .ml-guide {
   stroke: #3b82f6;
@@ -407,21 +483,26 @@
   gap: 4px;
 }
 
-/* 倍率快捷缩放：一个数字 + 单位 */
+/* 输出倍率：一行 = 标签 + 输入框 + 放大后的尺寸 */
 .ml-scale-row {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 8px;
 }
 .ml-scale-row .ml-label {
   margin: 0;
-  width: 28px;
+  width: auto;
   flex: none;
+  white-space: nowrap;
 }
 .ml-scale-row .ml-input {
   width: 78px;
   flex: none;
+}
+.ml-scale-row .ml-out-size {
+  margin-left: auto;
+  font-size: 12px;
+  opacity: 0.8;
 }
 
 .ml-check {
@@ -483,6 +564,8 @@
   font-family: inherit;
 }
 .ml-row:hover { background: rgba(255, 255, 255, 0.06); }
+.ml-row:disabled { opacity: 0.5; cursor: default; }
+.ml-row:disabled:hover { background: none; }
 .ml-row.on {
   background: rgba(255, 255, 255, 0.1);
   border-color: var(--border-color, #3f4552);

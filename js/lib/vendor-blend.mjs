@@ -4,11 +4,11 @@
 // .mjs 不会被当成扩展单独 import 一遍。
 
 import { h, render } from './vendor/preact.mjs';
-import { useState, useEffect, useRef, useCallback, useMemo } from './vendor/preact-hooks.mjs';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from './vendor/preact-hooks.mjs';
 import htm from './vendor/htm.mjs';
 
 export const html = htm.bind(h);
-export { h, render, useState, useEffect, useRef, useCallback, useMemo };
+export { h, render, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo };
 
 /**
  * 焦点是不是在一个「正在打字」的控件里。

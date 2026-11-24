@@ -96,6 +96,8 @@ app.registerExtension({
   name: "MOSS.Layout.Editor",
 
   async init() {
+    // 加载失败时这一行不会出现：浏览器控制台里会先报一条模块错误
+    console.log("[MOSS Layout] 扩展已加载");
     await loadStyle();
   },
 

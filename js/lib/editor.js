@@ -3,13 +3,17 @@
 // 状态只在这一个组件里，改完就写回节点的隐藏 widget（见 moss_layout.js），
 // 所以工作流一存就带着布局走。
 //
-// 画布尺寸不弹窗：直接拖画布右边 / 下边 / 右下角，Shift 锁宽高比，Ctrl 连 box 一起缩放。
+// 画布尺寸不直接改：点右上角「调整画布」进模式，8 个角/边随便拖、
+// 上方的浮窗里选比例和分辨率，点「确定」才写回去，「取消」就当没发生。
 
-import { html, render, useState, useEffect, useRef, useMemo, isTypingTarget } from './vendor-blend.mjs';
-import LayoutCanvas, { CANVAS_PAD } from './canvas.js';
+import { html, render, useState, useEffect, useLayoutEffect, useRef, useMemo, isTypingTarget } from './vendor-blend.mjs';
+import LayoutCanvas from './canvas.js';
 import { Modal, ImportDialog, toast } from './dialogs.js';
+import { CanvasSizeBar, panelSize, readPanelPrefs, writePanelPrefs } from './sizebar.js';
 import {
+  CANVAS_PAD,
   LABELS,
+  anchorPoint,
   autoCanvas,
   buildLayout,
   createItem,
@@ -17,15 +21,28 @@ import {
   emptyDoc,
   outputSize,
   parseLayout,
+  previewCanvas,
   reduceRatio,
-  scaleDoc,
   validateDoc,
+  viewBoxOf,
 } from './doc.js';
 
 const GRID_OPTIONS = [1, 2, 4, 8, 16, 32];
 const HISTORY_LIMIT = 80;
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
+
+/**
+ * 调整画布时纸面要挪多少：让「锚点」那一处在屏幕上不动。
+ * viewFrom / viewTo 是前后两份预览的可视范围，anchorFrom / anchorTo 是锚点在各自文档里的坐标。
+ * （视角是冻结的，所以 scale 全程不变。）
+ */
+function stepPaper(paper, scale, viewFrom, anchorFrom, viewTo, anchorTo) {
+  return {
+    left: paper.left + (anchorFrom[0] - viewFrom.x) * scale - (anchorTo[0] - viewTo.x) * scale,
+    top: paper.top + (anchorFrom[1] - viewFrom.y) * scale - (anchorTo[1] - viewTo.y) * scale,
+  };
+}
 
 // ---------------------------------------------------------------- 节点读写
 
@@ -232,7 +249,8 @@ function Editor({ node, onClose, initial }) {
   const [zoom, setZoom] = useState(1);
   const [showGrid, setShowGrid] = useState(true);
   const [importOpen, setImportOpen] = useState(false);
-  const [canvasDrag, setCanvasDrag] = useState(null);
+  // 调整画布模式：null = 正常编辑；有值时画布画的是预览，确定才写回去
+  const [adjust, setAdjust] = useState(null);
   const [fit, setFit] = useState(0.3);
   const [popRect, setPopRect] = useState(null);
   const [viewOpen, setViewOpen] = useState(false);
@@ -247,23 +265,27 @@ function Editor({ node, onClose, initial }) {
   const clipboard = useRef([]);
   const stageRef = useRef(null);
   const wrapRef = useRef(null);
-  // 拖画布时按下那一刻的文档：每帧都从它重算，不累积舍入误差
-  const canvasBase = useRef(null);
+  const adjustRef = useRef(adjust);
+  adjustRef.current = adjust;
+  // 一次拖拽里，每帧都从按下去那一刻的预览重算，不累积舍入误差
+  const dragBase = useRef(null);
 
   const warnings = useMemo(() => validateDoc(doc), [doc]);
   const errors = warnings.filter((w) => w.level === 'error');
 
-  // 任何改动都同步回节点的隐藏 widget
+  // 任何改动都同步回节点的隐藏 widget（预览不写，确定才算数）
   useEffect(() => {
     writeToNode(node, doc, Number(outputScale) || 1);
   }, [doc, outputScale, node]);
 
-  const dragging = Boolean(canvasDrag);
+  const adjusting = Boolean(adjust);
+  const viewDoc = adjust ? adjust.preview.doc : doc;
+  const canvasScale = (adjust?.fit ?? fit) * zoom;
 
   // 适应窗口：容器变了、画布尺寸变了都重算。
-  // 拖画布的这段时间里冻结：比例一变，指针和画布就对不上了。
+  // 调整画布期间冻结（只算一次），否则尺寸一变比例跟着变，指针和画布就对不上了。
   useEffect(() => {
-    if (dragging) return undefined;
+    if (adjusting) return undefined;
     const el = wrapRef.current;
     if (!el) return undefined;
     const measure = () => {
@@ -279,9 +301,32 @@ function Editor({ node, onClose, initial }) {
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [doc.width, doc.height, dragging]);
+  }, [doc.width, doc.height, adjusting]);
 
-  const scale = fit * zoom;
+  // 进入调整模式：先定一个「留了余量」的比例（给上方的浮窗和往四周长留空间）
+  useLayoutEffect(() => {
+    if (!adjust || adjust.fit != null) return;
+    const stage = stageRef.current;
+    const box = stage?.getBoundingClientRect() || { width: 800, height: 600 };
+    const slack = 1.16;
+    const next = Math.max(
+      0.05,
+      Math.min(
+        (box.width - 48) / ((docRef.current.width + CANVAS_PAD * 2) * slack),
+        (box.height - 48 - 64) / ((docRef.current.height + CANVAS_PAD * 2) * slack)
+      )
+    );
+    setAdjust((cur) => (cur ? { ...cur, fit: next } : cur));
+  }, [adjust]);
+
+  // 比例定下来之后再量纸张位置，钉住它（量必须在排版之后，所以分两步）
+  useLayoutEffect(() => {
+    if (!adjust || adjust.fit == null || adjust.paper) return;
+    const paper = measureAnchor();
+    if (paper) setAdjust((cur) => (cur ? { ...cur, paper } : cur));
+  }, [adjust]);
+
+  const scale = canvasScale;
 
   // ---------------------------------------------------------------- 历史
 
@@ -455,13 +500,23 @@ function Editor({ node, onClose, initial }) {
   // 逻辑要一直拿到最新的状态，但监听必须只注册一次：
   // 反复注册会把我们的监听排到弹窗外壳后面，Esc 就变成先关弹窗了。
   const apiRef = useRef(null);
-  apiRef.current = { selection, selectedIds, undo, redo, removeItems, pasteClipboard, setSelection };
+  // 具体的处理函数在下面才定义，赋值也放在下面（避免提前访问）
 
   useEffect(() => {
     const onKey = (e) => {
       const api = apiRef.current;
       const mod = e.ctrlKey || e.metaKey;
       const key = String(e.key || '').toLowerCase();
+
+      // 调整画布里 box 全部锁住：只留 Esc（等于取消），其它快捷键都不管
+      if (api.adjusting) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          api.cancelAdjust();
+        }
+        return;
+      }
 
       // Esc：先收浮窗，收完了才轮到关弹窗
       // （这条分支只在浮窗开着的时候抢先生效；弹窗自己的 Esc 由 Modal 的 onEsc 处理）
@@ -514,10 +569,10 @@ function Editor({ node, onClose, initial }) {
     return () => window.removeEventListener('keydown', onKey, true);
   }, []);
 
-  // ---------------------------------------------------------------- 画布尺寸（拖拽）
+  // ---------------------------------------------------------------- 调整画布
   //
-  // 尺寸不再弹窗：拖画布右边 / 下边 / 右下角。拖动期间把纸面的左/上边钉在原位，
-  // 画布只往右下长，这样指针位移和尺寸变化是 1:1 的（否则居中会把边拖着走）。
+  // 进模式 → 画布换成预览，8 个角/边随便拖；上方的浮窗选比例 / 分辨率。
+  // 只有「确定」才 mutate 回去（一段操作 = 一步历史），「取消」直接扔掉预览。
 
   /** 量一下纸面现在离舞台左上角有多远，换算成 margin 钉住 */
   const measureAnchor = () => {
@@ -529,31 +584,128 @@ function Editor({ node, onClose, initial }) {
     const cs = getComputedStyle(stage);
     const left = pr.left - sr.left + stage.scrollLeft - (parseFloat(cs.paddingLeft) || 0);
     const top = pr.top - sr.top + stage.scrollTop - (parseFloat(cs.paddingTop) || 0);
-    return { left: Math.max(0, Math.round(left)), top: Math.max(0, Math.round(top)) };
+    return { left: Math.round(left), top: Math.round(top) };
   };
 
-  const startCanvasDrag = () => {
-    pushHistory();
-    canvasBase.current = clone(docRef.current);
-    setCanvasDrag({ anchor: measureAnchor(), modifiers: { shift: false, ctrl: false } });
+  const startAdjust = () => {
+    if (adjustRef.current) return;
+    setSelection(null);
+    setPopSuppressed(false);
+    const base = clone(docRef.current);
+    setAdjust({
+      base,
+      preview: previewCanvas(base, { width: base.width, height: base.height, anchor: 'center', scale: false }),
+      panel: readPanelPrefs(),
+      mods: { shift: false, ctrl: false },
+      fit: null,
+      paper: null,
+    });
   };
 
-  const resizeCanvas = ({ width, height, scaleBoxes, modifiers }) => {
-    const base = canvasBase.current;
-    if (!base) return;
-    setDoc(scaleDoc(base, { width, height }, scaleBoxes ? 'axis' : 'none'));
-    setCanvasDrag((cur) => (cur ? { ...cur, modifiers: { ...modifiers } } : cur));
+  const cancelAdjust = () => {
+    if (!adjustRef.current) return;
+    dragBase.current = null;
+    setAdjust(null);
+    toast('已取消，画布没变');
+  };
+
+  const confirmAdjust = () => {
+    const cur = adjustRef.current;
+    if (!cur) return;
+    const next = cur.preview.doc;
+    dragBase.current = null;
+    setAdjust(null);
+    if (next.width === docRef.current.width && next.height === docRef.current.height) {
+      toast('尺寸没变');
+      return;
+    }
+    mutate(() => next);
+    toast(`画布改成 ${next.width} × ${next.height}`, 'ok');
+  };
+
+  /** 浮窗里改比例 / 百万像素 / 对齐：立刻按新尺寸出预览（以中心为原点） */
+  const patchPanel = (patch) => {
+    writePanelPrefs(patch);
+    setAdjust((cur) => {
+      if (!cur) return cur;
+      const panel = { ...cur.panel, ...patch };
+      if (!('ratio' in patch || 'megapixels' in patch || 'multiple' in patch)) return { ...cur, panel };
+      const size = panelSize(panel);
+      const preview = previewCanvas(cur.base, { ...size, anchor: 'center', scale: panel.scaleBoxes });
+      const s = (cur.fit || 1) * zoom;
+      const paper = cur.paper
+        ? stepPaper(
+            cur.paper,
+            s,
+            viewBoxOf(cur.preview.doc),
+            anchorPoint('center', cur.preview.doc.width, cur.preview.doc.height),
+            viewBoxOf(preview.doc),
+            anchorPoint('center', preview.doc.width, preview.doc.height)
+          )
+        : cur.paper;
+      return { ...cur, panel, preview, paper };
+    });
+  };
+
+  const beginCanvasDrag = () => {
+    const cur = adjustRef.current;
+    if (!cur) return;
+    dragBase.current = {
+      doc: cur.preview.doc,
+      paper: { ...(cur.paper || { left: 0, top: 0 }) },
+      view: viewBoxOf(cur.preview.doc),
+    };
+  };
+
+  /** 拖画布手柄：以对面那条边 / 角为锚点，尺寸按 32 吸附（由 canvas 算好） */
+  const resizeCanvas = ({ width, height, anchor, scaleBoxes, modifiers }) => {
+    const origin = dragBase.current;
+    if (!origin) return;
+    const preview = previewCanvas(origin.doc, { width, height, anchor, scale: scaleBoxes });
+    setAdjust((cur) => {
+      if (!cur) return cur;
+      const s = (cur.fit || 1) * zoom;
+      return {
+        ...cur,
+        preview,
+        paper: stepPaper(
+          origin.paper,
+          s,
+          origin.view,
+          anchorPoint(anchor, origin.doc.width, origin.doc.height),
+          viewBoxOf(preview.doc),
+          anchorPoint(anchor, preview.doc.width, preview.doc.height)
+        ),
+        mods: { ...modifiers },
+      };
+    });
   };
 
   const endCanvasDrag = () => {
-    canvasBase.current = null;
-    setCanvasDrag(null);
+    dragBase.current = null;
   };
+
+  /** 纸面位置：进入模式时量到的那个位置，之后每次只按「锚点不动」挪 */
+  const paperAnchor = adjust?.paper || null;
 
   /** 右侧「倍率」：只在输出时放大，画布本身不变 */
   const outSize = outputSize(doc, Number(outputScale) || 1);
 
+  // 键盘处理函数只注册一次，具体动作每次渲染刷新到这里
+  apiRef.current = {
+    selection,
+    selectedIds,
+    undo,
+    redo,
+    removeItems,
+    pasteClipboard,
+    setSelection,
+    adjusting,
+    cancelAdjust,
+  };
+
   const applyImport = ({ doc: nextDoc, warnings: warns }) => {
+    if (adjustRef.current) return;
     mutate(() => nextDoc);
     setImportOpen(false);
     setSelection(null);
@@ -568,6 +720,10 @@ function Editor({ node, onClose, initial }) {
     wide
     onClose=${onClose}
     onEsc=${() => {
+      if (adjusting) {
+        cancelAdjust();
+        return;
+      }
       if (selection) {
         setSelection(null);
         setPopSuppressed(false);
@@ -577,21 +733,37 @@ function Editor({ node, onClose, initial }) {
     }}
     bodyClass="ml-editor-body"
     actions=${html`
-      <button class="ml-btn sm" onClick=${() => setImportOpen(true)}>导入</button>
+      <button class="ml-btn sm" disabled=${adjusting} onClick=${() => setImportOpen(true)}>导入</button>
       <button class="ml-btn sm" onClick=${() => copyText(buildLayout(doc), '提示词已复制')}>复制提示词</button>
     `}
   >
     <div class="ml-stage-wrap" ref=${wrapRef}>
-      <div class="ml-ratio-chip" title="拖动画布右边 / 下边 / 右下角可以改尺寸">
-        <b>${doc.width} × ${doc.height}</b>
-        <span class="ml-ratio">${reduceRatio(doc.width, doc.height)}</span>
-        ${dragging
+      <div class="ml-ratio-chip" title=${adjusting ? '调整中：拖任意角或边改尺寸' : '点右上角「调整画布」改尺寸'}>
+        <b>${viewDoc.width} × ${viewDoc.height}</b>
+        <span class="ml-ratio">${reduceRatio(viewDoc.width, viewDoc.height)}</span>
+        ${adjusting
           ? html`<span class="ml-ratio-mod">
-              ${canvasDrag?.modifiers?.shift ? '锁比例' : ''}
-              ${canvasDrag?.modifiers?.ctrl ? '缩放 box' : ''}
+              调整中${adjust?.mods?.shift ? ' · 锁比例' : ''}${adjust?.mods?.ctrl ? ' · 缩放 box' : ''}
             </span>`
           : null}
       </div>
+
+      ${adjusting
+        ? null
+        : html`<button class="ml-adjust-btn" title="改画布尺寸：8 个角/边随便拖，也能按比例算" onClick=${startAdjust}>
+            调整画布
+          </button>`}
+
+      ${adjusting
+        ? html`<${CanvasSizeBar}
+            panel=${adjust.panel}
+            size=${{ width: viewDoc.width, height: viewDoc.height }}
+            onPanel=${patchPanel}
+            onConfirm=${confirmAdjust}
+            onCancel=${cancelAdjust}
+          />`
+        : null}
+
       <div
         class="ml-stage"
         ref=${stageRef}
@@ -602,14 +774,17 @@ function Editor({ node, onClose, initial }) {
         }}
       >
         <${LayoutCanvas}
-          doc=${doc}
+          doc=${viewDoc}
           scale=${scale}
           grid=${grid}
           fillAlpha=${fillAlpha}
           showBoxes
           showGrid=${showGrid}
           selection=${selection}
-          paperAnchor=${canvasDrag?.anchor || null}
+          locked=${adjusting}
+          showCanvasHandles=${adjusting}
+          scaleBoxes=${Boolean(adjust?.panel?.scaleBoxes)}
+          paperAnchor=${paperAnchor}
           onSelect=${(next, meta) => {
             setSelection(next);
             setPopSuppressed(Boolean(meta?.shift));
@@ -623,7 +798,7 @@ function Editor({ node, onClose, initial }) {
             }));
           }}
           onCommit=${() => {}}
-          onCanvasBegin=${startCanvasDrag}
+          onCanvasBegin=${beginCanvasDrag}
           onCanvasResize=${resizeCanvas}
           onCanvasEnd=${endCanvasDrag}
         />
@@ -631,11 +806,15 @@ function Editor({ node, onClose, initial }) {
 
       <div class="ml-toolbar">
         ${LABELS.map(
-          (label) => html`<button class=${`ml-btn sm add ${label}`} onClick=${() => addBox(label)}>
+          (label) => html`<button class=${`ml-btn sm add ${label}`} disabled=${adjusting} onClick=${() => addBox(label)}>
             <span class="ml-plus">+</span>${label}
           </button>`
         )}
-        <button class="ml-btn sm" disabled=${!selectedIds.length} onClick=${() => removeItems(selectedIds)}>删除</button>
+        <button
+          class="ml-btn sm"
+          disabled=${adjusting || !selectedIds.length}
+          onClick=${() => removeItems(selectedIds)}
+        >删除</button>
         <span class="ml-sep"></span>
         <div
           class="ml-view"
@@ -683,12 +862,14 @@ function Editor({ node, onClose, initial }) {
       </div>
 
       <div class="ml-hintbar">
-        <span><b>Ctrl</b>滚轮 缩放</span>
-        <span><b>Shift</b>点击 多选</span>
-        <span><b>Alt</b>点击 穿透</span>
-        <span><b>拖画布边</b> 改尺寸（Shift 锁比例 · Ctrl 缩放 box）</span>
-        <span><b>Ctrl+Z</b> 撤销</span>
-        <span><b>Del</b> 删除</span>
+        ${adjusting
+          ? html`<span><b>拖任意角 / 边</b> 改画布（Shift 锁比例 · Ctrl 缩放 box）</span>
+              <span>改完点上方 <b>确定</b>，或者 <b>Esc</b> 取消</span>`
+          : html`<span><b>Ctrl</b>滚轮 缩放</span>
+              <span><b>Shift</b>点击 多选</span>
+              <span><b>Alt</b>点击 穿透</span>
+              <span><b>Ctrl+Z</b> 撤销</span>
+              <span><b>Del</b> 删除</span>`}
         <span class="ml-count">${doc.items.length} 个 box</span>
       </div>
     </div>
@@ -736,9 +917,7 @@ function Editor({ node, onClose, initial }) {
       />
 
       <div class="ml-side-block">
-        <span class="ml-hint">输出时 width / height 会一起给出来；改画布拖右边 / 下边 / 右下角</span>
-
-        <div class="ml-scale-row">
+        <div class="ml-scale-row" title="只影响输出：提示词坐标和宽高按这个倍率放大，画布本身不变">
           <span class="ml-label">输出倍率</span>
           <input
             class="ml-input"
@@ -748,14 +927,11 @@ function Editor({ node, onClose, initial }) {
             max="8"
             value=${outputScale}
             placeholder="1"
-            title="只影响输出：提示词坐标和宽高按这个倍率放大，画布本身不变"
             onInput=${(e) => setOutputScale(e.currentTarget.value)}
           />
           <span class="ml-mono">×</span>
+          <span class="ml-out-size"><b class="ml-mono">${outSize.width} × ${outSize.height}</b></span>
         </div>
-        <span class="ml-hint">
-          只影响输出：${doc.width} × ${doc.height} → <b class="ml-mono">${outSize.width} × ${outSize.height}</b>，画布本身不变
-        </span>
       </div>
 
       ${warnings.length
@@ -778,17 +954,18 @@ function Editor({ node, onClose, initial }) {
           <span class="spacer"></span>
           <button
             class="ml-btn sm"
-            disabled=${!doc.items.length}
+            disabled=${adjusting || !doc.items.length}
             title="删掉画布上所有 box（Ctrl+Z 可撤销）"
             onClick=${clearAll}
           >清空</button>
         </div>
         ${doc.items.length
-          ? html`<div class="ml-list">
+          ? html`<div class=${`ml-list${adjusting ? ' locked' : ''}`}>
               ${doc.items.map(
                 (item, index) => html`<button
                   class=${`ml-row ${item.label}${selectedIds.includes(item.id) ? ' on' : ''}`}
-                  title=${boxPreview(item)}
+                  title=${adjusting ? '调整画布时不能编辑 box' : boxPreview(item)}
+                  disabled=${adjusting}
                   onClick=${() => pickFromList(item)}
                 >
                   <span class="ml-row-no">${index + 1}</span>

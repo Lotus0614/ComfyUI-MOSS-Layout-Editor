@@ -14,14 +14,11 @@ export const ALIGN = 16;
 /** 画布尺寸的对齐：拖拽 / 导入都按这个走 */
 export const CANVAS_ALIGN = 32;
 
+/** 画布外留的一圈（文档单位）：框跑出画布也照样画出来 */
+export const CANVAS_PAD = 96;
+
 /** label 只有这三种，颜色也是按它定的 */
 export const LABELS = ['object', 'character', 'text'];
-
-export const LABEL_TEXT = {
-  object: 'object',
-  character: 'character',
-  text: 'text',
-};
 
 /** 三种 label 的固定配色：描边更深，填充按 fillAlpha 调透明度 */
 export const LABEL_COLORS = {
@@ -45,8 +42,6 @@ export function uid(prefix = 'box') {
   return `${prefix}_${Date.now().toString(36)}_${seq.toString(36)}`;
 }
 
-export const canvasColors = (label, alpha) => labelColor(label, alpha);
-
 // ---------------------------------------------------------------- 尺寸
 
 /** 对齐到 16 的倍数（输出用） */
@@ -61,6 +56,41 @@ export function alignCanvas(value) {
   const n = Math.round(Number(value) || 0);
   if (!Number.isFinite(n) || n <= 0) return CANVAS_ALIGN;
   return Math.max(CANVAS_ALIGN, Math.ceil(n / CANVAS_ALIGN) * CANVAS_ALIGN);
+}
+
+/** 拖画布时吸附：就近取 32 的倍数 */
+export function snapCanvas(value) {
+  const n = Number(value) || 0;
+  return Math.max(CANVAS_ALIGN, Math.round(n / CANVAS_ALIGN) * CANVAS_ALIGN);
+}
+
+/** 官方 ResolutionSelector 的比例表，一字不差 */
+export const ASPECT_RATIOS = {
+  '1:1 (Square)': [1, 1],
+  '2:3 (Portrait Photo)': [2, 3],
+  '3:2 (Photo)': [3, 2],
+  '3:4 (Portrait Standard)': [3, 4],
+  '4:3 (Standard)': [4, 3],
+  '9:16 (Portrait Widescreen)': [9, 16],
+  '16:9 (Widescreen)': [16, 9],
+  '21:9 (Ultrawide)': [21, 9],
+};
+
+/**
+ * 按官方 ResolutionSelector 的算法算宽高：
+ *   scale = sqrt(mp * 1024 * 1024 / (w_ratio * h_ratio))
+ *   side  = round(side * scale / multiple) * multiple
+ * 结果再过一道 alignCanvas，保证画布永远是 32 的倍数。
+ */
+export function resolveSize({ ratio = '1:1 (Square)', megapixels = 1.0, multiple = CANVAS_ALIGN } = {}) {
+  const [w, h] = ASPECT_RATIOS[ratio] || ASPECT_RATIOS['1:1 (Square)'];
+  const step = Math.max(1, Math.round(Number(multiple) || CANVAS_ALIGN));
+  const mp = Math.max(0.01, Number(megapixels) || 1);
+  const scale = Math.sqrt((mp * 1024 * 1024) / (w * h));
+  return {
+    width: alignCanvas(Math.max(step, Math.round((w * scale) / step) * step)),
+    height: alignCanvas(Math.max(step, Math.round((h * scale) / step) * step)),
+  };
 }
 
 /** 宽高比：约分后的 "16:9"，左上角信息条用 */
@@ -85,11 +115,103 @@ export function resolveRatioSize(baseW, baseH, targetW, targetH) {
   const relH = Math.abs((Number(targetH) || h0) - h0) / h0;
 
   if (relW >= relH) {
-    const width = Math.max(CANVAS_ALIGN, Math.round((Number(targetW) || w0) / CANVAS_ALIGN) * CANVAS_ALIGN);
+    const width = snapCanvas(Number(targetW) || w0);
     return { width, height: Math.max(ALIGN, alignSize(width / ratio)) };
   }
-  const height = Math.max(CANVAS_ALIGN, Math.round((Number(targetH) || h0) / CANVAS_ALIGN) * CANVAS_ALIGN);
+  const height = snapCanvas(Number(targetH) || h0);
   return { width: Math.max(ALIGN, alignSize(height * ratio)), height };
+}
+
+// ---------------------------------------------------------------- 画布预览
+//
+// 调整画布时不直接改 doc：算一份「预览 doc」出来画，
+// 点确定才写回去，点取消扔掉就行。
+
+/** 画布上九个锚点（center + 四角四边）；锚点 = 改变尺寸时固定不动的那个位置 */
+export const ANCHOR_CENTER = 'center';
+
+export function anchorPoint(anchor, width, height) {
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+  switch (anchor) {
+    case 'nw':
+      return [0, 0];
+    case 'n':
+      return [w / 2, 0];
+    case 'ne':
+      return [w, 0];
+    case 'e':
+      return [w, h / 2];
+    case 'se':
+      return [w, h];
+    case 's':
+      return [w / 2, h];
+    case 'sw':
+      return [0, h];
+    case 'w':
+      return [0, h / 2];
+    default:
+      return [w / 2, h / 2];
+  }
+}
+
+/** 拖某个手柄时，对面那个锚点固定不动 */
+export const OPPOSITE_ANCHOR = {
+  nw: 'se',
+  n: 's',
+  ne: 'sw',
+  e: 'w',
+  se: 'nw',
+  s: 'n',
+  sw: 'ne',
+  w: 'e',
+};
+
+/**
+ * 算预览：新的画布尺寸 + 内容按锚点平移（scale 时再按轴缩放）。
+ * 返回的 tx / ty 是「内容在新画布里的位移」，画布对齐用得上。
+ */
+export function previewCanvas(doc, { width, height, anchor = ANCHOR_CENTER, scale = false } = {}) {
+  const baseW = Math.max(1, Number(doc.width) || 1);
+  const baseH = Math.max(1, Number(doc.height) || 1);
+  const nextW = Math.max(1, Math.round(Number(width) || baseW));
+  const nextH = Math.max(1, Math.round(Number(height) || baseH));
+  const sx = scale ? nextW / baseW : 1;
+  const sy = scale ? nextH / baseH : 1;
+  const [ax, ay] = anchorPoint(anchor, baseW, baseH);
+  const [bx, by] = anchorPoint(anchor, nextW, nextH);
+  const tx = bx - ax * sx;
+  const ty = by - ay * sy;
+
+  const items = (doc.items || []).map((item) => {
+    const [x1, y1, x2, y2] = item.bbox;
+    return {
+      ...item,
+      bbox: [
+        Math.round(tx + x1 * sx),
+        Math.round(ty + y1 * sy),
+        Math.round(tx + x2 * sx),
+        Math.round(ty + y2 * sy),
+      ],
+    };
+  });
+
+  return { doc: { ...doc, width: nextW, height: nextH, items }, tx, ty, sx, sy, anchor };
+}
+
+/** 可视范围 = 画布 + 一圈留白 + 所有跑到外面的框（canvas 和缩放手柄换算共用这一份） */
+export function viewBoxOf(doc, pad = CANVAS_PAD) {
+  let x1 = -pad;
+  let y1 = -pad;
+  let x2 = (doc.width || 0) + pad;
+  let y2 = (doc.height || 0) + pad;
+  for (const item of doc.items || []) {
+    x1 = Math.min(x1, item.bbox[0] - 10);
+    y1 = Math.min(y1, item.bbox[1] - 10);
+    x2 = Math.max(x2, item.bbox[2] + 10);
+    y2 = Math.max(y2, item.bbox[3] + 10);
+  }
+  return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
 }
 
 // ---------------------------------------------------------------- 坐标
@@ -371,34 +493,7 @@ export function validateDoc(doc) {
   return out;
 }
 
-export const blocking = (list) => list.filter((one) => one.level === 'error');
-
-// ---------------------------------------------------------------- 缩放
-
-/**
- * 换画布尺寸时怎么处理现有 box。
- *   axis  按轴各自缩放：x * newW/oldW, y * newH/oldH（拖画布时按住 Ctrl）
- *   none  只改画布，框原地不动（默认）
- * 尺寸由调用方算好（拖拽已经吸过 32），这里不再二次对齐，
- * 否则 Shift 锁比例算出来的那条边会被顶掉。
- */
-export function scaleDoc(doc, nextSize, mode = 'none') {
-  const size = { width: Number(nextSize.width), height: Number(nextSize.height) };
-  const oldW = doc.width || size.width;
-  const oldH = doc.height || size.height;
-  if (mode !== 'axis' || !doc.items?.length) return { ...doc, ...size };
-
-  const sx = size.width / oldW;
-  const sy = size.height / oldH;
-  const items = doc.items.map((item) => {
-    const [x1, y1, x2, y2] = item.bbox;
-    return {
-      ...item,
-      bbox: [Math.round(x1 * sx), Math.round(y1 * sy), Math.round(x2 * sx), Math.round(y2 * sy)],
-    };
-  });
-  return { ...doc, ...size, items };
-}
+// ---------------------------------------------------------------- 导入定尺寸
 
 /**
  * 把画布缩到刚好装下所有 box（导入没有宽高时用）。

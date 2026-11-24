@@ -5,18 +5,24 @@ import assert from 'node:assert/strict';
 import {
   alignCanvas,
   alignSize,
+  anchorPoint,
+  ASPECT_RATIOS,
   buildLayout,
   emptyDoc,
   fitDocToContent,
   fromMoss,
   normalizePalette,
+  OPPOSITE_ANCHOR,
   outputSize,
   parseLayout,
+  previewCanvas,
   reduceRatio,
   resolveRatioSize,
-  scaleDoc,
+  resolveSize,
+  snapCanvas,
   toMoss,
   validateDoc,
+  viewBoxOf,
 } from '../js/lib/doc.js';
 
 const results = [];
@@ -72,6 +78,92 @@ test('宽高比约分到最简', () => {
   assert.equal(reduceRatio(1920, 1080), '16:9');
   assert.equal(reduceRatio(800, 608), '25:19');
   assert.equal(reduceRatio(0, 0), '1:1');
+});
+
+test('拖画布吸附：就近取 32 的倍数', () => {
+  assert.equal(snapCanvas(1100), 1088);
+  assert.equal(snapCanvas(1000), 992);
+  assert.equal(snapCanvas(10), 32);
+  assert.equal(snapCanvas(0), 32);
+});
+
+test('分辨率算法跟官方 ResolutionSelector 一致，结果再对齐到 32', () => {
+  const cases = [
+    [{ ratio: '1:1 (Square)', megapixels: 1, multiple: 32 }, 1024, 1024],
+    [{ ratio: '16:9 (Widescreen)', megapixels: 1, multiple: 32 }, 1376, 768],
+    [{ ratio: '9:16 (Portrait Widescreen)', megapixels: 1, multiple: 32 }, 768, 1376],
+    [{ ratio: '2:3 (Portrait Photo)', megapixels: 1, multiple: 32 }, 832, 1248],
+    [{ ratio: '4:3 (Standard)', megapixels: 2, multiple: 32 }, 1664, 1248],
+    [{ ratio: '21:9 (Ultrawide)', megapixels: 1, multiple: 64 }, 1536, 640],
+  ];
+  for (const [input, wantW, wantH] of cases) {
+    const got = resolveSize(input);
+    assert.equal(`${got.width}×${got.height}`, `${wantW}×${wantH}`, JSON.stringify(input));
+    assert.equal(got.width % 32, 0, `宽要 32 的倍数：${got.width}`);
+    assert.equal(got.height % 32, 0, `高要 32 的倍数：${got.height}`);
+  }
+  assert.equal(Object.keys(ASPECT_RATIOS).length, 8);
+});
+
+// ---------------------------------------------------------------- 画布预览
+
+const boxDoc = () => ({
+  width: 1024,
+  height: 768,
+  summary: { caption: 'x', meta: [], canvas: 'single' },
+  items: [{ id: 'a', label: 'object', caption: 'c', text: '', tags: [], bbox: [100, 200, 300, 400] }],
+});
+
+test('锚点：四角四边加中心', () => {
+  assert.deepEqual(anchorPoint('nw', 100, 50), [0, 0]);
+  assert.deepEqual(anchorPoint('se', 100, 50), [100, 50]);
+  assert.deepEqual(anchorPoint('n', 100, 50), [50, 0]);
+  assert.deepEqual(anchorPoint('w', 100, 50), [0, 25]);
+  assert.deepEqual(anchorPoint('center', 100, 50), [50, 25]);
+  assert.equal(OPPOSITE_ANCHOR.w, 'e');
+  assert.equal(OPPOSITE_ANCHOR.nw, 'se');
+  assert.equal(OPPOSITE_ANCHOR.s, 'n');
+});
+
+test('选比例改尺寸：以中心为原点，内容只平移不缩放', () => {
+  const next = previewCanvas(boxDoc(), { width: 1280, height: 960, anchor: 'center' });
+  assert.deepEqual([next.tx, next.ty], [128, 96]);
+  assert.deepEqual(next.doc.items[0].bbox, [228, 296, 428, 496]);
+  assert.equal(next.doc.width, 1280);
+});
+
+test('拖右边：左边固定，内容不动', () => {
+  const next = previewCanvas(boxDoc(), { width: 1280, height: 768, anchor: 'w' });
+  assert.deepEqual([next.tx, next.ty], [0, 0]);
+  assert.deepEqual(next.doc.items[0].bbox, [100, 200, 300, 400]);
+});
+
+test('拖左边：右边固定，内容整体右移', () => {
+  const next = previewCanvas(boxDoc(), { width: 1280, height: 768, anchor: 'e' });
+  assert.deepEqual([next.tx, next.ty], [256, 0]);
+  assert.deepEqual(next.doc.items[0].bbox, [356, 200, 556, 400]);
+});
+
+test('拖动时连 box 一起缩放：绕锚点按轴缩放', () => {
+  const next = previewCanvas(boxDoc(), { width: 2048, height: 1536, anchor: 'nw', scale: true });
+  assert.deepEqual(next.doc.items[0].bbox, [200, 400, 600, 800]);
+  // 绕中心缩放：内容中心不动
+  const centered = previewCanvas(boxDoc(), { width: 2048, height: 1536, anchor: 'center', scale: true });
+  assert.deepEqual(centered.doc.items[0].bbox, [200, 400, 600, 800]);
+});
+
+test('预览用的小数坐标会收敛成整数', () => {
+  const next = previewCanvas(boxDoc(), { width: 1100, height: 800, anchor: 'center' });
+  next.doc.items[0].bbox.forEach((v) => assert.equal(Number.isInteger(v), true));
+});
+
+test('可视范围：画布 + 留白 + 跑出去的框', () => {
+  const plain = viewBoxOf({ width: 1024, height: 512, items: [] });
+  assert.deepEqual(plain, { x: -96, y: -96, width: 1216, height: 704 });
+  const out = viewBoxOf({ width: 1024, height: 512, items: [{ bbox: [-200, -50, 10, 10] }] });
+  assert.equal(out.x, -210);
+  assert.equal(out.y, -96);
+  assert.equal(out.width, 1216 + 114);
 });
 
 test('Shift 锁比例：主边吸 32，另一边按比例（16 对齐）', () => {
@@ -274,23 +366,7 @@ test('text 项缺 text 是 error，越界是 warn', () => {
   assert.equal(list.some((one) => one.level === 'warn' && /超出画布/.test(one.message)), true);
 });
 
-// ---------------------------------------------------------------- 缩放
-
-test('按住 Ctrl 拖画布：x、y 各用各的倍率，尺寸不再二次对齐', () => {
-  const doc = { ...sampleDoc(), width: 1000, height: 1000 };
-  const next = scaleDoc(doc, { width: 2000, height: 500 }, 'axis');
-  assert.equal(next.width, 2000);
-  assert.equal(next.height, 500, '500 不该被顶成 512');
-  // sx = 2，sy = 0.5
-  assert.deepEqual(next.items[0].bbox, [352, 112, 1600, 432]);
-});
-
-test('不缩放：只改画布', () => {
-  const doc = { ...sampleDoc(), width: 1000, height: 1000 };
-  const next = scaleDoc(doc, { width: 2000, height: 2000 }, 'none');
-  assert.equal(next.width, 2000);
-  assert.deepEqual(next.items[0].bbox, doc.items[0].bbox);
-});
+// ---------------------------------------------------------------- 自动定尺寸
 
 test('中心原点 JSON 没有宽高时，自动定尺寸与传入的 fallback 无关', () => {
   const text = buildLayout(sampleDoc());
