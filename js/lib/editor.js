@@ -185,13 +185,20 @@ function PaletteField({ value, onChange, label = 'palette（可选，按面积�
 function BoxPopover({ item, rect, onPatch, onDelete, onDuplicate, onClose }) {
   if (!item || !rect) return null;
   const width = 360;
-  const height = item.label === 'text' ? 430 : 360;
+  // 只用来决定朝上还是朝下：下面的空间不够就翻上去
+  const need = item.label === 'text' ? 430 : 360;
   let left = rect.left + rect.width / 2 - width / 2;
   left = Math.min(Math.max(8, left), window.innerWidth - width - 8);
-  let top = rect.bottom + 8;
-  if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 8);
+  const spaceBelow = window.innerHeight - rect.bottom - 8;
+  const spaceAbove = rect.top - 8;
+  const flip = spaceBelow < need && spaceAbove > spaceBelow;
+  // 朝下用 top 贴框底，朝上用 bottom 贴框顶：
+  // 这样不管浮窗实际多高，都跟框保持一样的 8px 间距（以前按估算高度减，翻上去会离得很远）
+  const place = flip
+    ? `left:${Math.round(left)}px;bottom:${Math.round(window.innerHeight - rect.top + 8)}px;max-height:${Math.max(160, spaceAbove)}px`
+    : `left:${Math.round(left)}px;top:${Math.round(rect.bottom + 8)}px;max-height:${Math.max(160, spaceBelow)}px`;
 
-  return html`<div class="ml-pop" style=${`left:${left}px;top:${top}px;width:${width}px`}>
+  return html`<div class="ml-pop" style=${`${place};width:${width}px`}>
     <div class="ml-pop-head">
       <span class=${`ml-dot ${item.label}`}></span>
       <select

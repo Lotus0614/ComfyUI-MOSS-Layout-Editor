@@ -202,10 +202,20 @@ try {
     if (!pop || !sel) return null;
     const p = pop.getBoundingClientRect();
     const b = sel.getBoundingClientRect();
-    return { popTop: p.top, popLeft: p.left, boxBottom: b.bottom, inside: p.left >= 0 && p.right <= window.innerWidth };
+    return {
+      popTop: p.top,
+      popLeft: p.left,
+      boxBottom: b.bottom,
+      gap: Math.round(p.top - b.bottom),
+      inside: p.left >= 0 && p.right <= window.innerWidth,
+    };
   })()`);
   check('点框后浮出属性窗', Boolean(popInfo));
-  check('浮窗在框下方', popInfo && popInfo.popTop >= popInfo.boxBottom - 2, popInfo ? `pop ${Math.round(popInfo.popTop)} vs box ${Math.round(popInfo.boxBottom)}` : '');
+  check(
+    '浮窗在框下方，间距 8px',
+    popInfo && Math.abs(popInfo.gap - 8) <= 1,
+    popInfo ? `pop.top=${Math.round(popInfo.popTop)} box.bottom=${Math.round(popInfo.boxBottom)} gap=${popInfo.gap}` : ''
+  );
 
   await evaluate(`(() => { const t = document.querySelector('.ml-pop textarea'); t.focus(); t.value = 'a ceramic cup'; t.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   await sleep(300);
@@ -892,6 +902,67 @@ try {
     Boolean(hitTest && hitTest.hitClass.includes('ml-box')),
     `命中 ${hitTest?.hitClass} / left=${hitTest?.left}`
   );
+
+  // ---------------------------------------------------------------- 浮窗翻到上方也要贴着框
+  // 把窗口压矮 + 放大画布，框就落在下半屏：下面放不下浮窗，应该翻到上面并且贴着框顶
+  await send('Emulation.setDeviceMetricsOverride', { width: 1680, height: 620, deviceScaleFactor: 1, mobile: false });
+  await sleep(500);
+  await evaluate(`(() => { const t = document.querySelector('.ml-view-trigger'); t.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })); })()`);
+  await sleep(250);
+  await evaluate(`(() => {
+    const range = document.querySelector('.ml-view-pop input[type="range"]');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(range, '2');
+    range.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await sleep(450);
+  await evaluate(`document.querySelector('.ml-view-trigger').dispatchEvent(new PointerEvent('pointerleave', { bubbles: true }))`);
+  await sleep(300);
+  await evaluate(`(() => { const s = document.querySelector('.ml-stage'); if (s) s.scrollTop = s.scrollHeight; })()`);
+  await sleep(350);
+  const lowerScan = await evaluate(`(() => {
+    const stage = document.querySelector('.ml-stage');
+    const sr = stage.getBoundingClientRect();
+    const boxes = [...document.querySelectorAll('.ml-box')].map((el) => {
+      const r = el.getBoundingClientRect();
+      return { id: el.dataset.id, top: r.top, bottom: r.bottom };
+    });
+    if (!boxes.length) return null;
+    const lowest = boxes.reduce((a, b) => (a.bottom >= b.bottom ? a : b));
+    // 把最低那个框滚到舞台底部附近：下面就没地方放浮窗了
+    stage.scrollTop += lowest.bottom - (sr.top + sr.height - 24);
+    const el = document.querySelector('.ml-box[data-id="' + lowest.id + '"]');
+    const r = el.getBoundingClientRect();
+    return {
+      cx: Math.round(r.left + r.width / 2),
+      cy: Math.round(r.top + r.height / 2),
+      top: Math.round(r.top),
+      bottom: Math.round(r.bottom),
+      innerHeight: window.innerHeight,
+    };
+  })()`);
+  const lower = lowerScan && lowerScan.cy > 40 && lowerScan.cy < lowerScan.innerHeight - 40 ? lowerScan : null;
+  if (lower) {
+    await clickAt(lower.cx, lower.cy);
+    await sleep(350);
+    const flipInfo = await evaluate(`(() => {
+      const pop = document.querySelector('.ml-pop');
+      const box = document.querySelector('.ml-box.sel');
+      if (!pop || !box) return null;
+      const p = pop.getBoundingClientRect();
+      const b = box.getBoundingClientRect();
+      return { gap: Math.round(b.top - p.bottom), popTop: Math.round(p.top), flipped: p.top < b.top };
+    })()`);
+    check(
+      '浮窗翻到上方时也贴着框顶（间距 8px）',
+      Boolean(flipInfo) && flipInfo.flipped && Math.abs(flipInfo.gap - 8) <= 1 && flipInfo.popTop >= 0,
+      JSON.stringify(flipInfo)
+    );
+  } else {
+    check('浮窗翻到上方时也贴着框顶（间距 8px）', false, `没找到靠下的框 ${JSON.stringify(lowerScan)}`);
+  }
+  await send('Emulation.clearDeviceMetricsOverride');
+  await sleep(400);
 
   const serialized = await evaluate(`(() => { const s = window.__mossNode.serialize(); return { values: s.widgets_values, hasLayout: JSON.stringify(s.widgets_values || []).includes('abs_centralized') }; })()`);
   check('工作流序列化里带着布局', serialized.hasLayout);

@@ -617,6 +617,7 @@
   border-radius: 9px;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
   font-family: var(--font-sans, system-ui, sans-serif);
+  overflow: auto; /* 上下空间不够时按 max-height 滚动，但不脱离框 */
 }
 
 .ml-pop-head {
