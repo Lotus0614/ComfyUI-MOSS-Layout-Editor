@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-moss-layout-editor"
+version = "1.0.0"
+description = "Visual editor for MOSS Layout JSON: place object / character / text boxes and output the prompt plus canvas size."
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Lotus0614/comfyui-moss-layout-editor"
+
+[tool.comfy]
+PublisherId = ""
+DisplayName = "MOSS Layout Editor"

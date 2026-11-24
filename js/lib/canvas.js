@@ -1,0 +1,351 @@
+// 画布：把每个 box 画成一个带 label 的框。
+//
+// 移植自 MOSS 漫画工坊的 web/components/canvas.mjs，去掉了漫画专用的语义
+// （panel / bubble / 角色表 / 竖排），只留「框 + label + 文字预览」。
+//
+// 交互：
+//   Shift + 点击  加选 / 减选
+//   Alt + 点击    在被压住的一摞里往下穿一层
+//   普通点击      选中最上面那个；点已选中的保持整组
+//   8 个手柄      单选框时出现，拖拽改尺寸
+//   Ctrl + 滚轮   缩放（由外层接管）
+
+import { html, useRef, useState, useEffect } from './vendor-blend.mjs';
+import { labelColor } from './doc.js';
+
+const MIN_SIZE = 40;
+const SNAP = 6;
+
+/** 画布外留的一圈：框跑出画布也照样画出来，不被 SVG 裁掉 */
+export const CANVAS_PAD = 96;
+
+/** 框里显示的正文：text 优先显示要渲染的字符，其余显示 caption */
+function bodyOf(item) {
+  if (item.label === 'text') return item.text || item.caption || '';
+  return item.caption || '';
+}
+
+/** 横排折行，整体居中 */
+function horizontalLines(text, bbox, fontSize) {
+  const [x1, y1, x2, y2] = bbox;
+  const perLine = Math.max(1, Math.floor((x2 - x1 - 12) / (fontSize * 1.02)));
+  const lines = [];
+  for (const raw of String(text || '').split('\n')) {
+    const chars = [...raw];
+    for (let i = 0; i < chars.length; i += perLine) lines.push(chars.slice(i, i + perLine).join(''));
+    if (!chars.length) lines.push('');
+  }
+  const maxLines = Math.max(1, Math.floor((y2 - y1 - 24) / (fontSize * 1.35)));
+  const shown = lines.slice(0, maxLines);
+  const startY = (y1 + y2) / 2 - (shown.length * fontSize * 1.35) / 2 + fontSize;
+  return shown.map((line, i) => ({ x: (x1 + x2) / 2, y: startY + i * fontSize * 1.35, text: line }));
+}
+
+function ItemBox({ item, selected, primary, fillAlpha }) {
+  const [x1, y1, x2, y2] = item.bbox;
+  const w = Math.max(0, x2 - x1);
+  const h = Math.max(0, y2 - y1);
+  const color = labelColor(item.label, fillAlpha);
+  const fontSize = Math.max(16, Math.min(w / 14, h / 5, 30));
+  const body = bodyOf(item);
+  const rows = horizontalLines(body, item.bbox, fontSize);
+  const tag = `${item.label}`;
+
+  return html`<g>
+    <rect
+      data-id=${item.id}
+      class=${`ml-box ml-${item.label}${selected ? ' sel' : ''}${selected && !primary ? ' sel-multi' : ''}`}
+      style=${`fill:${color.fill};stroke:${color.stroke}`}
+      x=${x1}
+      y=${y1}
+      width=${w}
+      height=${h}
+    />
+    <text class="ml-tag" x=${x1 + 6} y=${y1 + 15}>${tag}</text>
+    ${rows.map(
+      (row) => html`<text class="ml-text" x=${row.x} y=${row.y} font-size=${fontSize} text-anchor="middle">${row.text}</text>`
+    )}
+  </g>`;
+}
+
+export default function LayoutCanvas({
+  doc,
+  scale,
+  grid = 4,
+  fillAlpha = 0.5,
+  showBoxes = true,
+  showGrid = true,
+  selection,
+  onSelect,
+  onBegin,
+  onChange,
+  onCommit,
+}) {
+  const W = doc.width;
+  const H = doc.height;
+  const svgRef = useRef(null);
+  const dragRef = useRef(null);
+  const [guides, setGuides] = useState([]);
+
+  // 可视范围 = 画布 + 一圈留白 + 所有跑到外面的框。
+  // 这样框拖出画布也不会被 SVG 视口裁掉，仍然能看到、能拖回来。
+  let vx1 = -CANVAS_PAD;
+  let vy1 = -CANVAS_PAD;
+  let vx2 = W + CANVAS_PAD;
+  let vy2 = H + CANVAS_PAD;
+  for (const item of doc.items) {
+    const pad = 10;
+    vx1 = Math.min(vx1, item.bbox[0] - pad);
+    vy1 = Math.min(vy1, item.bbox[1] - pad);
+    vx2 = Math.max(vx2, item.bbox[2] + pad);
+    vy2 = Math.max(vy2, item.bbox[3] + pad);
+  }
+  const viewW = vx2 - vx1;
+  const viewH = vy2 - vy1;
+
+  function pointOf(event) {
+    const rect = svgRef.current.getBoundingClientRect();
+    return {
+      x: vx1 + ((event.clientX - rect.left) / rect.width) * viewW,
+      y: vy1 + ((event.clientY - rect.top) / rect.height) * viewH,
+    };
+  }
+
+  function edges() {
+    const xs = [0, W / 2, W];
+    const ys = [0, H / 2, H];
+    for (const item of doc.items) {
+      xs.push(item.bbox[0], item.bbox[2]);
+      ys.push(item.bbox[1], item.bbox[3]);
+    }
+    return { xs, ys };
+  }
+
+  function snap(value, candidates) {
+    let best = value;
+    let dist = SNAP + 1;
+    for (const c of candidates) {
+      const d = Math.abs(value - c);
+      if (d < dist) {
+        dist = d;
+        best = c;
+      }
+    }
+    return dist <= SNAP ? best : value;
+  }
+
+  function idsOf(sel) {
+    if (!sel) return [];
+    if (Array.isArray(sel.ids) && sel.ids.length) return sel.ids;
+    return sel.id ? [sel.id] : [];
+  }
+
+  /** 指针压着的所有元素，上面的排前面（items 里越靠后画得越上） */
+  function stackAt(pt) {
+    return [...doc.items]
+      .reverse()
+      .filter((it) => pt.x >= it.bbox[0] && pt.x <= it.bbox[2] && pt.y >= it.bbox[1] && pt.y <= it.bbox[3]);
+  }
+
+  function onCanvasDown(event) {
+    if (event.button !== 0) return;
+    if (!showBoxes) {
+      onSelect?.(null, { shift: event.shiftKey });
+      return;
+    }
+    const hits = stackAt(pointOf(event));
+    const held = idsOf(selection);
+
+    if (!hits.length) {
+      if (!event.shiftKey) onSelect?.(null, { shift: false });
+      return;
+    }
+
+    let target;
+    if (event.altKey) {
+      const index = hits.findIndex((it) => it.id === selection?.id);
+      target = hits[(index + 1) % hits.length];
+    } else {
+      target = hits.find((it) => held.includes(it.id)) || hits[0];
+    }
+
+    let ids;
+    if (event.shiftKey) {
+      ids = held.includes(target.id) ? held.filter((id) => id !== target.id) : [...held, target.id];
+      if (!ids.length) {
+        onSelect?.(null, { shift: true });
+        return;
+      }
+    } else if (held.includes(target.id)) {
+      ids = held;
+    } else {
+      ids = [target.id];
+    }
+
+    const primary = ids.includes(selection?.id) ? selection.id : target.id;
+    // 多选状态下单击（没有拖动）收敛成单个
+    const collapse = !event.shiftKey && !event.altKey && ids.length > 1 ? target.id : null;
+    onSelect?.({ kind: target.label, id: primary, ids }, { shift: event.shiftKey, alt: event.altKey });
+    onBegin?.();
+    startDrag(event, ids, 'move', primary, collapse);
+  }
+
+  function startDrag(event, ids, mode, primary, collapse = null) {
+    const origin = {};
+    for (const id of ids) {
+      const item = doc.items.find((it) => it.id === id);
+      if (item) origin[id] = [...item.bbox];
+    }
+    if (!origin[primary]) return;
+    dragRef.current = { ids: Object.keys(origin), primary, mode, start: pointOf(event), origin, moved: false, collapse };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp, { once: true });
+  }
+
+  function onMove(event) {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const base = drag.origin[drag.primary];
+    if (!base) return;
+    const pt = pointOf(event);
+    const dx = pt.x - drag.start.x;
+    const dy = pt.y - drag.start.y;
+    const step = Math.max(1, Number(grid) || 1);
+    const round = (v) => Math.round(v / step) * step;
+
+    if (drag.mode === 'move') {
+      const moved = [base[0] + dx, base[1] + dy, base[2] + dx, base[3] + dy];
+      const { xs, ys } = edges();
+      const ox = snap(moved[0], xs) - moved[0];
+      const oy = snap(moved[1], ys) - moved[1];
+      setGuides(
+        Math.abs(ox) > 0.5 || Math.abs(oy) > 0.5
+          ? [
+              ...(Math.abs(ox) > 0.5 ? [{ x: moved[0] + ox, y1: 0, y2: H }] : []),
+              ...(Math.abs(oy) > 0.5 ? [{ y: moved[1] + oy, x1: 0, x2: W }] : []),
+            ]
+          : []
+      );
+      drag.moved = true;
+      onChange?.(
+        drag.ids.map((id) => {
+          const b = drag.origin[id];
+          return { id, bbox: [b[0] + dx + ox, b[1] + dy + oy, b[2] + dx + ox, b[3] + dy + oy].map(round) };
+        })
+      );
+      return;
+    }
+
+    // 手柄：只改一个
+    const [x1, y1, x2, y2] = base;
+    const bbox = [x1, y1, x2, y2];
+    if (drag.mode.includes('w')) bbox[0] = x1 + dx;
+    if (drag.mode.includes('e')) bbox[2] = x2 + dx;
+    if (drag.mode.includes('n')) bbox[1] = y1 + dy;
+    if (drag.mode.includes('s')) bbox[3] = y2 + dy;
+    if (bbox[2] - bbox[0] < MIN_SIZE) {
+      if (drag.mode.includes('w')) bbox[0] = bbox[2] - MIN_SIZE;
+      else bbox[2] = bbox[0] + MIN_SIZE;
+    }
+    if (bbox[3] - bbox[1] < MIN_SIZE) {
+      if (drag.mode.includes('n')) bbox[1] = bbox[3] - MIN_SIZE;
+      else bbox[3] = bbox[1] + MIN_SIZE;
+    }
+
+    drag.moved = true;
+    onChange?.([{ id: drag.primary, bbox: bbox.map(round) }]);
+  }
+
+  function onUp() {
+    const drag = dragRef.current;
+    window.removeEventListener('pointermove', onMove);
+    setGuides([]);
+    dragRef.current = null;
+    if (!drag) return;
+    if (drag.moved) return onCommit?.();
+    if (drag.collapse) {
+      const item = doc.items.find((it) => it.id === drag.collapse);
+      if (item) onSelect?.({ kind: item.label, id: item.id, ids: [item.id] }, { shift: false });
+    }
+  }
+
+  useEffect(() => () => window.removeEventListener('pointermove', onMove), []);
+
+  const handles = (bbox) => {
+    const [x1, y1, x2, y2] = bbox;
+    const mx = (x1 + x2) / 2;
+    const my = (y1 + y2) / 2;
+    return [
+      ['nw', x1, y1],
+      ['n', mx, y1],
+      ['ne', x2, y1],
+      ['e', x2, my],
+      ['se', x2, y2],
+      ['s', mx, y2],
+      ['sw', x1, y2],
+      ['w', x1, my],
+    ];
+  };
+
+  const selIds = idsOf(selection);
+  const primaryId = selection?.id || selIds[selIds.length - 1] || null;
+  const selectedItem = primaryId ? doc.items.find((it) => it.id === primaryId) : null;
+
+  const gridLines = [];
+  if (showGrid && grid >= 8 && scale * grid >= 6) {
+    for (let x = grid; x < W; x += grid) gridLines.push({ x1: x, y1: 0, x2: x, y2: H });
+    for (let y = grid; y < H; y += grid) gridLines.push({ x1: 0, y1: y, x2: W, y2: y, horizontal: true });
+  }
+
+  return html`<div class="ml-paper" style=${`width:${viewW * scale}px;height:${viewH * scale}px`}>
+    <svg
+      ref=${svgRef}
+      viewBox=${`${vx1} ${vy1} ${viewW} ${viewH}`}
+      width=${viewW * scale}
+      height=${viewH * scale}
+      onPointerDown=${onCanvasDown}
+    >
+      <rect class="ml-canvas-bg" x="0" y="0" width=${W} height=${H} fill="#ffffff" />
+      <rect class="ml-canvas-edge" x="0" y="0" width=${W} height=${H} />
+
+      ${gridLines.length
+        ? html`<g class="ml-grid">${gridLines.map((g) => html`<line x1=${g.x1} y1=${g.y1} x2=${g.x2} y2=${g.y2} />`)}</g>`
+        : null}
+
+      ${showBoxes
+        ? doc.items.map(
+            (item) => html`<${ItemBox}
+              key=${item.id}
+              item=${item}
+              selected=${selIds.includes(item.id)}
+              primary=${item.id === primaryId}
+              fillAlpha=${fillAlpha}
+            />`
+          )
+        : null}
+
+      ${guides.map((g) =>
+        g.x !== undefined
+          ? html`<line class="ml-guide" x1=${g.x} y1=${g.y1} x2=${g.x} y2=${g.y2} />`
+          : html`<line class="ml-guide" x1=${g.x1} y1=${g.y} x2=${g.x2} y2=${g.y} />`
+      )}
+
+      ${showBoxes && selectedItem && selIds.length === 1
+        ? handles(selectedItem.bbox).map(
+            ([mode, x, y]) =>
+              html`<rect
+                class=${`ml-handle ${mode}`}
+                x=${x - 6}
+                y=${y - 6}
+                width="12"
+                height="12"
+                onPointerDown=${(e) => {
+                  e.stopPropagation();
+                  startDrag(e, [selectedItem.id], mode, selectedItem.id);
+                }}
+              />`
+          )
+        : null}
+    </svg>
+  </div>`;
+}

@@ -1,0 +1,10 @@
+{
+  "name": "comfyui-moss-layout-editor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ComfyUI node: visual editor for MOSS Layout JSON",
+  "scripts": {
+    "test": "node tools/test-doc.mjs"
+  }
+}
