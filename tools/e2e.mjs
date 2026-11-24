@@ -77,13 +77,13 @@ async function clickAt(x, y, modifiers = 0) {
   await sleep(120);
 }
 
-async function dragFromTo(x1, y1, x2, y2) {
-  await mouse('mousePressed', x1, y1);
+async function dragFromTo(x1, y1, x2, y2, modifiers = 0) {
+  await mouse('mousePressed', x1, y1, { modifiers });
   for (let i = 1; i <= 6; i += 1) {
-    await mouse('mouseMoved', x1 + ((x2 - x1) * i) / 6, y1 + ((y2 - y1) * i) / 6, { buttons: 1 });
+    await mouse('mouseMoved', x1 + ((x2 - x1) * i) / 6, y1 + ((y2 - y1) * i) / 6, { buttons: 1, modifiers });
     await sleep(24);
   }
-  await mouse('mouseReleased', x2, y2);
+  await mouse('mouseReleased', x2, y2, { modifiers });
   await sleep(160);
 }
 
@@ -104,6 +104,15 @@ async function typeText(text) {
 
 const boxRects = () =>
   evaluate(`[...document.querySelectorAll('.ml-box')].map((el) => { const r = el.getBoundingClientRect(); return { id: el.dataset.id, left: r.left, top: r.top, width: r.width, height: r.height, fill: el.style.fill, stroke: el.style.stroke }; })`);
+
+// 终稿形态（中心原点 yxyx）→ 左上原点的 [x1,y1,x2,y2]，好直接和画布尺寸比
+const insideBoxes = (s) =>
+  (s.doc?.items || []).map(({ bbox: [y1, x1, y2, x2] }) => [
+    x1 + s.width / 2,
+    y1 + s.height / 2,
+    x2 + s.width / 2,
+    y2 + s.height / 2,
+  ]);
 
 const nodeState = () =>
   evaluate(`(() => {
@@ -318,65 +327,163 @@ try {
   await sleep(500);
   check('鼠标离开后才关', await evaluate('!document.querySelector(".ml-view-pop")'));
 
-  // ---------------------------------------------------------------- 画布尺寸弹窗
-  await evaluate(`[...document.querySelectorAll('.ml-side .ml-btn')].find((b) => b.textContent.includes('修改画布')).click()`);
-  await sleep(300);
-  check('尺寸弹窗打开', await evaluate('Boolean(document.querySelector(".ml-modal.window")) || document.querySelectorAll(".ml-modal").length >= 2'));
-  const dialogWidth = await evaluate(`[...document.querySelectorAll('.ml-modal')].pop().getBoundingClientRect().width`);
-  check('尺寸弹窗是窄的（≤560px）', dialogWidth <= 560, `${Math.round(dialogWidth)}px`);
+  // ---------------------------------------------------------------- 画布尺寸：直接拖
+  check(
+    '没有「修改画布」按钮了',
+    await evaluate(`![...document.querySelectorAll('.ml-side .ml-btn')].some((b) => b.textContent.includes('修改画布'))`)
+  );
 
-  await evaluate(`(() => {
-    const selects = [...document.querySelectorAll('.ml-overlay .ml-modal')].pop().querySelectorAll('select');
-    selects[0].value = '16:9 (Widescreen)';
-    selects[0].dispatchEvent(new Event('change', { bubbles: true }));
-  })()`);
-  await sleep(200);
-  const computed = await evaluate(`[...document.querySelectorAll('.ml-modal')].pop().querySelector('.ml-calc').textContent`);
-  check('分辨率算得对（16:9 / 1MP / 16 对齐）', computed.includes('1360 × 768'), computed.trim());
-
-  await evaluate(`[...document.querySelectorAll('.ml-modal')].pop().querySelector('.ml-calc-row .ml-btn').click()`);
-  await sleep(200);
-  await evaluate(`[...document.querySelectorAll('.ml-modal')].pop().querySelectorAll('.ml-modal-foot .ml-btn.primary')[0].click()`);
-  await sleep(400);
-  state = await nodeState();
-  check('确定后画布尺寸变了', state.width === 1360 && state.height === 768, `${state.width} × ${state.height}`);
-  check('尺寸弹窗关闭', (await evaluate('document.querySelectorAll(".ml-modal").length')) === 1);
-
-  // ---------------------------------------------------------------- 尺寸弹窗记住上次的选择
-  await evaluate(`[...document.querySelectorAll('.ml-side .ml-btn')].find((b) => b.textContent.includes('修改画布')).click()`);
-  await sleep(300);
-  await evaluate(`(() => {
-    const modal = [...document.querySelectorAll('.ml-modal')].pop();
-    const selects = modal.querySelectorAll('select'); // ratio / multiple / mode
-    selects[0].value = '2:3 (Portrait Photo)';
-    selects[0].dispatchEvent(new Event('change', { bubbles: true }));
-    selects[1].value = '32';
-    selects[1].dispatchEvent(new Event('change', { bubbles: true }));
-    const mp = modal.querySelector('.ml-size-grid.three input[type=number]');
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-    setter.call(mp, '2.5');
-    mp.dispatchEvent(new Event('input', { bubbles: true }));
-  })()`);
+  // 先把缩放「适应」回 100%，否则手柄会跑到舞台外面点不到
+  await evaluate(`(() => { const t = document.querySelector('.ml-view-trigger'); t.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })); })()`);
   await sleep(250);
-  await evaluate(`[...document.querySelectorAll('.ml-modal')].pop().querySelector('.ml-modal-foot .ml-btn').click()`); // 取消
-  await sleep(300);
-  await evaluate(`[...document.querySelectorAll('.ml-side .ml-btn')].find((b) => b.textContent.includes('修改画布')).click()`);
-  await sleep(300);
-  const remembered = await evaluate(`(() => {
-    const modal = [...document.querySelectorAll('.ml-modal')].pop();
-    const selects = modal.querySelectorAll('select');
-    const mp = modal.querySelector('.ml-size-grid.three input[type=number]');
-    return { ratio: selects[0].value, multiple: selects[1].value, mp: mp.value };
+  await evaluate(`[...document.querySelectorAll('.ml-view-pop .ml-btn')].find((b) => b.textContent.includes('适应'))?.click()`);
+  await sleep(350);
+  await evaluate(`document.querySelector('.ml-view-trigger').dispatchEvent(new PointerEvent('pointerleave', { bubbles: true }))`);
+  await sleep(250);
+  await evaluate(`(() => { const s = document.querySelector('.ml-stage'); if (s) { s.scrollLeft = 0; s.scrollTop = 0; } })()`);
+
+  const handleAt = (mode) =>
+    evaluate(`(() => {
+      const el = document.querySelector('.ml-canvas-handle.${mode}');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, inside: r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight };
+    })()`);
+  const handles = { e: await handleAt('e'), s: await handleAt('s'), se: await handleAt('se') };
+  check('画布右 / 下 / 右下三个手柄都在', Boolean(handles.e && handles.s && handles.se), JSON.stringify(handles));
+  check(
+    '三个手柄都在可视区里（能点到）',
+    [handles.e, handles.s, handles.se].every((h) => h && h.inside === true),
+    JSON.stringify(handles)
+  );
+
+  const chipText = () =>
+    evaluate(`document.querySelector('.ml-ratio-chip')?.textContent?.replace(/\\s+/g, ' ').trim() || ''`);
+  const sizeBefore = await nodeState();
+  const chip = await chipText();
+  check(
+    '左上角显示宽高和比例',
+    chip.includes(`${sizeBefore.width} × ${sizeBefore.height}`) && /\d+:\d+/.test(chip),
+    chip
+  );
+
+  // 撤销一次拖拽
+  const undoDrag = async (times = 1) => {
+    await evaluate('document.activeElement?.blur(); document.body.focus();');
+    for (let i = 0; i < times; i += 1) await key('z', { ctrl: true });
+    await sleep(250);
+  };
+
+  // 拖右边 → 改宽，box 不动
+  await dragFromTo(handles.e.x, handles.e.y, handles.e.x + 128, handles.e.y);
+  const afterWidth = await nodeState();
+  check(
+    '拖右边改宽度，吸附到 32',
+    afterWidth.width > sizeBefore.width && afterWidth.width % 32 === 0,
+    `${sizeBefore.width} → ${afterWidth.width}`
+  );
+  check('拖画布不会动 box', JSON.stringify(insideBoxes(afterWidth)) === JSON.stringify(insideBoxes(sizeBefore)));
+  check('左上角的数字跟着变', (await chipText()).includes(`${afterWidth.width} × ${afterWidth.height}`), await chipText());
+  await undoDrag(1);
+  const backFromWidth = await nodeState();
+  check(
+    '一段拖拽只占一步历史，Ctrl+Z 能还原',
+    backFromWidth.width === sizeBefore.width && backFromWidth.height === sizeBefore.height,
+    `${backFromWidth.width} × ${backFromWidth.height}`
+  );
+
+  // 拖下边 → 改高
+  const sHandle = await handleAt('s');
+  await dragFromTo(sHandle.x, sHandle.y, sHandle.x, sHandle.y + 80);
+  const afterHeight = await nodeState();
+  check(
+    '拖下边改高度，吸附到 32',
+    afterHeight.height > sizeBefore.height && afterHeight.height % 32 === 0,
+    `${sizeBefore.height} → ${afterHeight.height}`
+  );
+  await undoDrag(1);
+
+  // Shift：锁比例 + 拖拽中网格固定 32
+  const ratioState = await nodeState();
+  const ratio = ratioState.width / ratioState.height;
+  const seHandle = await handleAt('se');
+  await mouse('mousePressed', seHandle.x, seHandle.y, { modifiers: 8 });
+  for (let i = 1; i <= 4; i += 1) {
+    await mouse('mouseMoved', seHandle.x + i * 18, seHandle.y + i * 8, { buttons: 1, modifiers: 8 });
+    await sleep(30);
+  }
+  const duringDrag = await evaluate(`(() => {
+    const chipEl = document.querySelector('.ml-ratio-chip');
+    const lines = [...document.querySelectorAll('.ml-grid line')].map((l) => {
+      const x1 = Number(l.getAttribute('x1'));
+      return x1 > 0 ? x1 : Number(l.getAttribute('y1'));
+    });
+    return { chip: chipEl?.textContent?.replace(/\\s+/g, ' ').trim() || '', lines };
   })()`);
   check(
-    '再次打开尺寸弹窗还是上次的选择',
-    remembered.ratio.startsWith('2:3') && remembered.multiple === '32' && Number(remembered.mp) === 2.5,
-    JSON.stringify(remembered)
+    '拖画布时网格固定 32',
+    duringDrag.lines.length > 0 && duringDrag.lines.every((v) => v % 32 === 0),
+    `${duringDrag.lines.length} 条，首条 ${duringDrag.lines[0]}`
   );
-  await evaluate(`[...document.querySelectorAll('.ml-modal')].pop().querySelector('.ml-modal-foot .ml-btn').click()`);
+  check('拖画布时左上角提示「锁比例」', duringDrag.chip.includes('锁比例'), duringDrag.chip);
+  await mouse('mouseReleased', seHandle.x + 72, seHandle.y + 32, { modifiers: 8 });
   await sleep(250);
+  const afterShift = await nodeState();
+  check(
+    'Shift 拖画布保持宽高比',
+    Math.abs(afterShift.width / afterShift.height - ratio) / ratio < 0.02,
+    `${afterShift.width} × ${afterShift.height} vs ${ratio.toFixed(3)}`
+  );
+  check('Shift 拖的宽也吸附到 32', afterShift.width % 32 === 0, `${afterShift.width}`);
+  await undoDrag(1);
 
-  // ---------------------------------------------------------------- 导入
+  // Ctrl：所有 box 按轴缩放
+  const boxesScale = (before, after) => {
+    const sx = after.width / before.width;
+    const sy = after.height / before.height;
+    const from = insideBoxes(before);
+    const to = insideBoxes(after);
+    const ok = from.every((bbox, index) => {
+      const now = to[index] || [];
+      const want = bbox.map((v, k) => Math.round(v * (k % 2 === 0 ? sx : sy)));
+      return want.every((v, k) => Math.abs(v - now[k]) <= 1);
+    });
+    return { ok, sx, sy };
+  };
+
+  const ctrlBefore = await nodeState();
+  const ctrlHandle = await handleAt('se');
+  await dragFromTo(ctrlHandle.x, ctrlHandle.y, ctrlHandle.x + 96, ctrlHandle.y + 64, 2);
+  const ctrlAfter = await nodeState();
+  const ctrlScaled = boxesScale(ctrlBefore, ctrlAfter);
+  check(
+    'Ctrl 拖画布：所有 box 按轴跟着缩放',
+    ctrlScaled.ok && ctrlAfter.width !== ctrlBefore.width,
+    `sx=${ctrlScaled.sx.toFixed(2)} sy=${ctrlScaled.sy.toFixed(2)} ${ctrlBefore.width}×${ctrlBefore.height} → ${ctrlAfter.width}×${ctrlAfter.height}`
+  );
+  await undoDrag(1);
+
+  // Ctrl + Shift：锁比例和缩放一起生效
+  const bothBefore = await nodeState();
+  const bothRatio = bothBefore.width / bothBefore.height;
+  const bothHandle = await handleAt('se');
+  await dragFromTo(bothHandle.x, bothHandle.y, bothHandle.x + 90, bothHandle.y + 30, 10);
+  const bothAfter = await nodeState();
+  const bothScaled = boxesScale(bothBefore, bothAfter);
+  check(
+    'Ctrl+Shift 锁比例和缩放同时生效',
+    bothScaled.ok && Math.abs(bothAfter.width / bothAfter.height - bothRatio) / bothRatio < 0.02,
+    `${bothAfter.width} × ${bothAfter.height} sx=${bothScaled.sx.toFixed(2)}`
+  );
+  await undoDrag(1);
+  const settled = await nodeState();
+  check(
+    '撤销后回到拖动前的尺寸',
+    settled.width === sizeBefore.width && settled.height === sizeBefore.height,
+    `${settled.width} × ${settled.height}`
+  );
+
+  // ---------------------------------------------------------------- 导入（不用填宽高）
   const draft = JSON.stringify({
     width: 800,
     height: 1200,
@@ -390,22 +497,17 @@ try {
   });
   await evaluate(`[...document.querySelectorAll('.ml-modal-head .ml-btn')].find((b) => b.textContent.trim() === '导入').click()`);
   await sleep(300);
-  const importHasRatio = await evaluate(`(() => {
+  const importUi = await evaluate(`(() => {
     const modal = [...document.querySelectorAll('.ml-modal')].pop();
-    const selects = modal.querySelectorAll('select'); // ratio / multiple
     return {
-      ratio: selects.length >= 2,
-      calc: modal.textContent.includes('算出来'),
-      rememberedRatio: selects[0] ? selects[0].value : '',
-      rememberedMultiple: selects[1] ? selects[1].value : '',
+      numbers: modal.querySelectorAll('input[type=number]').length,
+      selects: modal.querySelectorAll('select').length,
+      hint: modal.textContent.includes('拖画布'),
     };
   })()`);
-  check('导入弹窗也有按比例算尺寸', importHasRatio.ratio && importHasRatio.calc, JSON.stringify(importHasRatio));
-  check(
-    '导入弹窗和尺寸弹窗共用缓存',
-    importHasRatio.rememberedRatio.startsWith('2:3') && importHasRatio.rememberedMultiple === '32',
-    `${importHasRatio.rememberedRatio} / ${importHasRatio.rememberedMultiple}`
-  );
+  check('导入弹窗里不再有宽高输入框', importUi.numbers === 0 && importUi.selects === 0, JSON.stringify(importUi));
+  check('导入弹窗说明画布怎么来', importUi.hint === true);
+
   await evaluate(`(() => {
     const area = [...document.querySelectorAll('.ml-modal')].pop().querySelector('textarea');
     const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
@@ -413,18 +515,55 @@ try {
     area.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
   await sleep(400);
-  const sizeInputs = await evaluate(`[...document.querySelectorAll('.ml-modal')].pop().querySelectorAll('.ml-size-grid input')`.replace('.ml-size-grid input', '.ml-input[type=number]'));
-  const importW = await evaluate(`[...[...document.querySelectorAll('.ml-modal')].pop().querySelectorAll('input[type=number]')][0].value`);
-  const importH = await evaluate(`[...[...document.querySelectorAll('.ml-modal')].pop().querySelectorAll('input[type=number]')][1].value`);
-  check('导入时 JSON 里的宽高自动填进输入框', String(importW) === '800' && String(importH) === '1200', `${importW} × ${importH}`);
-  void sizeInputs;
-
+  const previewBox = await evaluate(
+    `[...document.querySelectorAll('.ml-modal')].pop().querySelector('.ml-import-size')?.textContent?.replace(/\\s+/g, ' ').trim() || ''`
+  );
+  check('导入弹窗里能预览画布尺寸（宽高向上对齐 32）', previewBox.includes('800 × 1216'), previewBox);
   await evaluate(`[...[...document.querySelectorAll('.ml-modal')].pop().querySelectorAll('.ml-modal-foot .ml-btn')].find((b) => b.textContent.includes('导入')).click()`);
   await sleep(500);
   state = await nodeState();
   check('导入后 box 数正确', state.doc.items.length === 2, `${state.doc.items.length} 个`);
-  check('导入后画布尺寸正确', state.width === 800 && state.height === 1200, `${state.width} × ${state.height}`);
+  check('导入后画布尺寸对齐到 32', state.width === 800 && state.height === 1216, `${state.width} × ${state.height}`);
   check('导入后 caption 正确', state.doc.summary.caption === '导入进来的海报', state.doc.summary.caption);
+
+  // 中心原点、没有宽高的 JSON：按 box 自动定画布
+  const noSize = JSON.stringify({
+    summary: { caption: '没有宽高的海报', canvas: 'multi_panel' },
+    items: [
+      { label: 'object', caption: 'cup', bbox: [-280, -200, 260, 180] },
+      { label: 'character', caption: 'girl', bbox: [-180, 120, 300, 460] },
+    ],
+    bbox_coord_space: 'abs_centralized',
+    bbox_format: 'yxyx',
+  });
+  await evaluate(`[...document.querySelectorAll('.ml-modal-head .ml-btn')].find((b) => b.textContent.trim() === '导入').click()`);
+  await sleep(300);
+  await evaluate(`(() => {
+    const area = [...document.querySelectorAll('.ml-modal')].pop().querySelector('textarea');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(area, ${JSON.stringify(noSize)});
+    area.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await sleep(400);
+  const autoPreview = await evaluate(
+    `[...document.querySelectorAll('.ml-modal')].pop().querySelector('.ml-import-size')?.textContent?.replace(/\\s+/g, ' ').trim() || ''`
+  );
+  check('没带宽高时提示「按 box 自动推出」', autoPreview.includes('自动推出'), autoPreview);
+  await evaluate(`[...[...document.querySelectorAll('.ml-modal')].pop().querySelectorAll('.ml-modal-foot .ml-btn')].find((b) => b.textContent.includes('导入')).click()`);
+  await sleep(500);
+  state = await nodeState();
+  const autoBoxes = insideBoxes(state);
+  check('自动推的画布对齐 32', state.width % 32 === 0 && state.height % 32 === 0, `${state.width} × ${state.height}`);
+  check(
+    '自动推的画布正好装下所有 box',
+    autoBoxes.every(([x1, y1, x2, y2]) => x1 >= 0 && y1 >= 0 && x2 <= state.width && y2 <= state.height),
+    JSON.stringify({ boxes: autoBoxes, size: [state.width, state.height] })
+  );
+  check(
+    '自动推的尺寸跟 box 一样大（不留多余空白，只补到 32）',
+    state.width === 672 && state.height === 608 && JSON.stringify(autoBoxes) === JSON.stringify([[6, 14, 386, 554], [326, 114, 666, 594]]),
+    `${state.width} × ${state.height} / boxes ${JSON.stringify(autoBoxes)}`
+  );
 
   // ---------------------------------------------------------------- 右侧「输出倍率」：只影响输出
   const beforeScale = await nodeState();
@@ -442,14 +581,21 @@ try {
       scale: payload.scale,
       baseW: payload.width,
       baseH: payload.height,
-      canvasLabel: document.querySelector('.ml-side .ml-size')?.textContent?.trim() || '',
       hint: document.querySelector('.ml-side .ml-scale-row + .ml-hint')?.textContent?.replace(/\\s+/g, ' ').trim() || '',
       boxes: document.querySelectorAll('.ml-box').length,
     };
   })()`);
   check('倍率不影响画布本身', afterScale.width === beforeScale.width && afterScale.height === beforeScale.height, `${afterScale.width}×${afterScale.height}`);
-  check('倍率记进了节点数据', Number(scaleUi.scale) === 2 && scaleUi.baseW === 800 && scaleUi.baseH === 1200, JSON.stringify(scaleUi));
-  check('右侧提示里能看到输出尺寸', scaleUi.hint.includes('1600') && scaleUi.hint.includes('2400'), scaleUi.hint);
+  check(
+    '倍率记进了节点数据',
+    Number(scaleUi.scale) === 2 && scaleUi.baseW === beforeScale.width && scaleUi.baseH === beforeScale.height,
+    JSON.stringify(scaleUi)
+  );
+  check(
+    '右侧提示里能看到输出尺寸',
+    scaleUi.hint.includes(String(beforeScale.width * 2)) && scaleUi.hint.includes(String(beforeScale.height * 2)),
+    scaleUi.hint
+  );
   check('画布上的框数量不变', scaleUi.boxes === beforeScale.doc.items.length, `${scaleUi.boxes} 个`);
 
   // 改回 1 倍，后面的用例继续按真实尺寸断言
@@ -505,7 +651,12 @@ try {
     };
   })()`);
   check('存进工作流的布局是终稿形态', stored.inner?.bbox_coord_space === 'abs_centralized');
-  check('存进工作流的尺寸是 800×1200', stored.width === 800 && stored.height === 1200, `${stored.width}×${stored.height}`);
+  const live = await nodeState();
+  check(
+    '存进工作流的尺寸和画布一致',
+    stored.width === live.width && stored.height === live.height,
+    `${stored.width}×${stored.height} vs ${live.width}×${live.height}`
+  );
   check('按钮/信息条没有混进保存的数据', !stored.saved.includes('moss_info'), stored.saved.slice(0, 40));
 
   // ---------------------------------------------------------------- 右栏 box 列表

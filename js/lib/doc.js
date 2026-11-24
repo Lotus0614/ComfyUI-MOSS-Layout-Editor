@@ -8,7 +8,11 @@
 //   { summary:{meta,canvas,caption,palette}, items:[{label,caption,bbox,text?,tags?,palette?}],
 //     bbox_coord_space:"abs_centralized", bbox_format:"yxyx" }
 
+/** 输出尺寸的对齐（和 nodes.py 的 ALIGN 保持一致） */
 export const ALIGN = 16;
+
+/** 画布尺寸的对齐：拖拽 / 导入都按这个走 */
+export const CANVAS_ALIGN = 32;
 
 /** label 只有这三种，颜色也是按它定的 */
 export const LABELS = ['object', 'character', 'text'];
@@ -45,38 +49,47 @@ export const canvasColors = (label, alpha) => labelColor(label, alpha);
 
 // ---------------------------------------------------------------- 尺寸
 
+/** 对齐到 16 的倍数（输出用） */
 export function alignSize(value) {
   const n = Math.round(Number(value) || 0);
   if (!Number.isFinite(n) || n <= 0) return ALIGN;
   return Math.max(ALIGN, Math.ceil(n / ALIGN) * ALIGN);
 }
 
-/** 官方 ResolutionSelector 的比例表，一字不差 */
-export const ASPECT_RATIOS = {
-  '1:1 (Square)': [1, 1],
-  '2:3 (Portrait Photo)': [2, 3],
-  '3:2 (Photo)': [3, 2],
-  '3:4 (Portrait Standard)': [3, 4],
-  '4:3 (Standard)': [4, 3],
-  '9:16 (Portrait Widescreen)': [9, 16],
-  '16:9 (Widescreen)': [16, 9],
-  '21:9 (Ultrawide)': [21, 9],
-};
+/** 画布尺寸对齐到 32 的倍数（向上取整，最小 32） */
+export function alignCanvas(value) {
+  const n = Math.round(Number(value) || 0);
+  if (!Number.isFinite(n) || n <= 0) return CANVAS_ALIGN;
+  return Math.max(CANVAS_ALIGN, Math.ceil(n / CANVAS_ALIGN) * CANVAS_ALIGN);
+}
+
+/** 宽高比：约分后的 "16:9"，左上角信息条用 */
+export function reduceRatio(width, height) {
+  const a = Math.max(1, Math.round(Number(width) || 0));
+  const b = Math.max(1, Math.round(Number(height) || 0));
+  const gcd = (x, y) => (y ? gcd(y, x % y) : x);
+  const g = gcd(a, b) || 1;
+  return `${a / g}:${b / g}`;
+}
 
 /**
- * 按官方 ResolutionSelector 的算法算宽高：
- *   scale = sqrt(mp * 1024 * 1024 / (w_ratio * h_ratio))
- *   side  = round(side * scale / multiple) * multiple
+ * 按住 Shift 拖画布时的尺寸：保持开始那一刻的宽高比。
+ * 变化幅度大的那条轴当主边、吸到 32 的倍数，另一条按比例算出来再对齐到 16
+ * （16 是后端输出用的对齐，这样「画布尺寸」和「节点输出的 width/height」不会差几个像素）。
  */
-export function resolveSize({ ratio = '1:1 (Square)', megapixels = 1.0, multiple = ALIGN } = {}) {
-  const [w, h] = ASPECT_RATIOS[ratio] || ASPECT_RATIOS['1:1 (Square)'];
-  const step = Math.max(1, Math.round(Number(multiple) || ALIGN));
-  const mp = Math.max(0.01, Number(megapixels) || 1);
-  const scale = Math.sqrt((mp * 1024 * 1024) / (w * h));
-  return {
-    width: Math.max(step, Math.round((w * scale) / step) * step),
-    height: Math.max(step, Math.round((h * scale) / step) * step),
-  };
+export function resolveRatioSize(baseW, baseH, targetW, targetH) {
+  const w0 = Math.max(1, Number(baseW) || 1);
+  const h0 = Math.max(1, Number(baseH) || 1);
+  const ratio = w0 / h0;
+  const relW = Math.abs((Number(targetW) || w0) - w0) / w0;
+  const relH = Math.abs((Number(targetH) || h0) - h0) / h0;
+
+  if (relW >= relH) {
+    const width = Math.max(CANVAS_ALIGN, Math.round((Number(targetW) || w0) / CANVAS_ALIGN) * CANVAS_ALIGN);
+    return { width, height: Math.max(ALIGN, alignSize(width / ratio)) };
+  }
+  const height = Math.max(CANVAS_ALIGN, Math.round((Number(targetH) || h0) / CANVAS_ALIGN) * CANVAS_ALIGN);
+  return { width: Math.max(ALIGN, alignSize(height * ratio)), height };
 }
 
 // ---------------------------------------------------------------- 坐标
@@ -117,8 +130,8 @@ export function normalizeBbox(bbox, size = { width: 1024, height: 1024 }) {
 
 export function emptyDoc(size = { width: 1024, height: 1024 }) {
   return {
-    width: alignSize(size.width),
-    height: alignSize(size.height),
+    width: alignCanvas(size.width),
+    height: alignCanvas(size.height),
     summary: { caption: '', meta: [], canvas: 'single' },
     items: [],
   };
@@ -262,9 +275,15 @@ export function parseLayout(text, fallbackSize = { width: 1024, height: 1024 }) 
   const centralized = declared === 'abs_centralized' || declared === 'yxyx' || (declared === undefined && looksCentral);
 
   const hasSize = Number(data.width) > 0 && Number(data.height) > 0;
+  // 尺寸原样用（不在这里对齐）：中心原点的坐标要用同一个尺寸反解才准，
+  // 对齐交给调用方（导入时 alignCanvas，画布拖拽自己吸 32）。
+  const pick = (value, fallback) => {
+    const n = Math.round(Number(value));
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  };
   const size = {
-    width: alignSize(hasSize ? data.width : fallbackSize.width),
-    height: alignSize(hasSize ? data.height : fallbackSize.height),
+    width: hasSize ? pick(data.width, 1024) : pick(fallbackSize.width, 1024),
+    height: hasSize ? pick(data.height, 1024) : pick(fallbackSize.height, 1024),
   };
 
   const items = [];
@@ -358,44 +377,64 @@ export const blocking = (list) => list.filter((one) => one.level === 'error');
 
 /**
  * 换画布尺寸时怎么处理现有 box。
- *   axis    按轴各自缩放（默认）：x * newW/oldW, y * newH/oldH
- *   uniform 等比：取较小的倍率，绕画布中心缩放，框的形状不变
- *   none    只改画布，框原地不动
+ *   axis  按轴各自缩放：x * newW/oldW, y * newH/oldH（拖画布时按住 Ctrl）
+ *   none  只改画布，框原地不动（默认）
+ * 尺寸由调用方算好（拖拽已经吸过 32），这里不再二次对齐，
+ * 否则 Shift 锁比例算出来的那条边会被顶掉。
  */
-export function scaleDoc(doc, nextSize, mode = 'axis') {
-  const size = { width: alignSize(nextSize.width), height: alignSize(nextSize.height) };
+export function scaleDoc(doc, nextSize, mode = 'none') {
+  const size = { width: Number(nextSize.width), height: Number(nextSize.height) };
   const oldW = doc.width || size.width;
   const oldH = doc.height || size.height;
-  if (mode === 'none' || !doc.items?.length) return { ...doc, ...size };
+  if (mode !== 'axis' || !doc.items?.length) return { ...doc, ...size };
 
   const sx = size.width / oldW;
   const sy = size.height / oldH;
-  const s = Math.min(sx, sy);
-  const cx = size.width / 2;
-  const cy = size.height / 2;
-  const ocx = oldW / 2;
-  const ocy = oldH / 2;
-
   const items = doc.items.map((item) => {
     const [x1, y1, x2, y2] = item.bbox;
-    let bbox;
-    if (mode === 'uniform') {
-      bbox = [
-        Math.round((x1 - ocx) * s + cx),
-        Math.round((y1 - ocy) * s + cy),
-        Math.round((x2 - ocx) * s + cx),
-        Math.round((y2 - ocy) * s + cy),
-      ];
-    } else {
-      bbox = [
-        Math.round(x1 * sx),
-        Math.round(y1 * sy),
-        Math.round(x2 * sx),
-        Math.round(y2 * sy),
-      ];
-    }
-    return { ...item, bbox };
+    return {
+      ...item,
+      bbox: [Math.round(x1 * sx), Math.round(y1 * sy), Math.round(x2 * sx), Math.round(y2 * sy)],
+    };
   });
-
   return { ...doc, ...size, items };
+}
+
+/**
+ * 把画布缩到刚好装下所有 box（导入没有宽高时用）。
+ * 画布对齐到 32，box 整体平移让内容居中，所以平移后一定全部落在画布内。
+ */
+export function fitDocToContent(doc) {
+  const items = doc.items || [];
+  if (!items.length) {
+    return { ...doc, width: alignCanvas(doc.width), height: alignCanvas(doc.height) };
+  }
+
+  let x1 = Infinity;
+  let y1 = Infinity;
+  let x2 = -Infinity;
+  let y2 = -Infinity;
+  for (const item of items) {
+    x1 = Math.min(x1, item.bbox[0]);
+    y1 = Math.min(y1, item.bbox[1]);
+    x2 = Math.max(x2, item.bbox[2]);
+    y2 = Math.max(y2, item.bbox[3]);
+  }
+
+  const contentW = Math.max(1, x2 - x1);
+  const contentH = Math.max(1, y2 - y1);
+  const width = alignCanvas(contentW);
+  const height = alignCanvas(contentH);
+  const dx = Math.round((width - contentW) / 2 - x1);
+  const dy = Math.round((height - contentH) / 2 - y1);
+
+  return {
+    ...doc,
+    width,
+    height,
+    items: items.map((item) => ({
+      ...item,
+      bbox: [item.bbox[0] + dx, item.bbox[1] + dy, item.bbox[2] + dx, item.bbox[3] + dy],
+    })),
+  };
 }

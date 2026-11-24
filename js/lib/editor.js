@@ -1,14 +1,15 @@
-// 编辑器主体：左边画布 + 工具栏，右边 summary 与画布尺寸。
+// 编辑器主体：左边画布 + 工具栏，右边 summary 与输出倍率。
 //
-// 状态只在这一个组件里，改完就写回节点的三个隐藏 widget（见 entry.js），
+// 状态只在这一个组件里，改完就写回节点的隐藏 widget（见 moss_layout.js），
 // 所以工作流一存就带着布局走。
+//
+// 画布尺寸不弹窗：直接拖画布右边 / 下边 / 右下角，Shift 锁宽高比，Ctrl 连 box 一起缩放。
 
 import { html, render, useState, useEffect, useRef, useMemo, isTypingTarget } from './vendor-blend.mjs';
 import LayoutCanvas, { CANVAS_PAD } from './canvas.js';
-import { Modal, SizeDialog, ImportDialog, toast } from './dialogs.js';
+import { Modal, ImportDialog, toast } from './dialogs.js';
 import {
   LABELS,
-  alignSize,
   autoCanvas,
   buildLayout,
   createItem,
@@ -16,6 +17,7 @@ import {
   emptyDoc,
   outputSize,
   parseLayout,
+  reduceRatio,
   scaleDoc,
   validateDoc,
 } from './doc.js';
@@ -33,8 +35,9 @@ function widgetOf(node, name) {
 
 /**
  * 从节点读回文档。
- * 存的是外壳 { width, height, layout_json }：尺寸和提示词绑在同一个值里，
+ * 存的是外壳 { width, height, scale, layout_json }：尺寸和提示词绑在同一个值里，
  * 不会出现「widget 改了、排队时还是旧的」这种各说各话。
+ * 尺寸原样用（老工作流里可能有非 32 倍数的画布），挪一下手柄就会归到 32。
  */
 export function readFromNode(node) {
   const text = String(widgetOf(node, 'layout_json')?.value || '').trim();
@@ -42,18 +45,23 @@ export function readFromNode(node) {
     return { doc: emptyDoc({ width: 1024, height: 1024 }), warnings: [], empty: true, outputScale: 1 };
   }
 
+  const num = (value, fallback) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : fallback;
+  };
+
   try {
     const payload = JSON.parse(text);
     const inner = typeof payload?.layout_json === 'string' ? payload.layout_json : null;
     const layout = inner ? JSON.parse(inner) : payload;
     const size = {
-      width: Number(payload?.width) || 1024,
-      height: Number(payload?.height) || 1024,
+      width: num(payload?.width, 1024),
+      height: num(payload?.height, 1024),
     };
     const result = parseLayout(JSON.stringify(layout), size);
     const scale = Number(payload?.scale);
     return {
-      doc: { ...result.doc, width: alignSize(size.width), height: alignSize(size.height) },
+      doc: { ...result.doc, width: size.width, height: size.height },
       warnings: result.warnings,
       empty: false,
       outputScale: Number.isFinite(scale) && scale > 0 ? scale : 1,
@@ -223,8 +231,8 @@ function Editor({ node, onClose, initial }) {
   const [fillAlpha, setFillAlpha] = useState(0.5);
   const [zoom, setZoom] = useState(1);
   const [showGrid, setShowGrid] = useState(true);
-  const [sizeOpen, setSizeOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [canvasDrag, setCanvasDrag] = useState(null);
   const [fit, setFit] = useState(0.3);
   const [popRect, setPopRect] = useState(null);
   const [viewOpen, setViewOpen] = useState(false);
@@ -239,6 +247,8 @@ function Editor({ node, onClose, initial }) {
   const clipboard = useRef([]);
   const stageRef = useRef(null);
   const wrapRef = useRef(null);
+  // 拖画布时按下那一刻的文档：每帧都从它重算，不累积舍入误差
+  const canvasBase = useRef(null);
 
   const warnings = useMemo(() => validateDoc(doc), [doc]);
   const errors = warnings.filter((w) => w.level === 'error');
@@ -248,8 +258,12 @@ function Editor({ node, onClose, initial }) {
     writeToNode(node, doc, Number(outputScale) || 1);
   }, [doc, outputScale, node]);
 
-  // 适应窗口：容器变了、画布尺寸变了都重算
+  const dragging = Boolean(canvasDrag);
+
+  // 适应窗口：容器变了、画布尺寸变了都重算。
+  // 拖画布的这段时间里冻结：比例一变，指针和画布就对不上了。
   useEffect(() => {
+    if (dragging) return undefined;
     const el = wrapRef.current;
     if (!el) return undefined;
     const measure = () => {
@@ -265,7 +279,7 @@ function Editor({ node, onClose, initial }) {
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [doc.width, doc.height]);
+  }, [doc.width, doc.height, dragging]);
 
   const scale = fit * zoom;
 
@@ -500,18 +514,40 @@ function Editor({ node, onClose, initial }) {
     return () => window.removeEventListener('keydown', onKey, true);
   }, []);
 
-  // ---------------------------------------------------------------- 尺寸 / 导入
+  // ---------------------------------------------------------------- 画布尺寸（拖拽）
+  //
+  // 尺寸不再弹窗：拖画布右边 / 下边 / 右下角。拖动期间把纸面的左/上边钉在原位，
+  // 画布只往右下长，这样指针位移和尺寸变化是 1:1 的（否则居中会把边拖着走）。
 
-  const applySize = ({ width, height, mode }) => {
-    const next = alignSize(width);
-    const nextH = alignSize(height);
-    if (next === doc.width && nextH === doc.height) {
-      setSizeOpen(false);
-      return;
-    }
-    mutate((cur) => scaleDoc(cur, { width: next, height: nextH }, mode));
-    setSizeOpen(false);
-    toast(`画布改成 ${next} × ${nextH}`, 'ok');
+  /** 量一下纸面现在离舞台左上角有多远，换算成 margin 钉住 */
+  const measureAnchor = () => {
+    const stage = stageRef.current;
+    const paper = stage?.querySelector('.ml-paper');
+    if (!stage || !paper) return null;
+    const sr = stage.getBoundingClientRect();
+    const pr = paper.getBoundingClientRect();
+    const cs = getComputedStyle(stage);
+    const left = pr.left - sr.left + stage.scrollLeft - (parseFloat(cs.paddingLeft) || 0);
+    const top = pr.top - sr.top + stage.scrollTop - (parseFloat(cs.paddingTop) || 0);
+    return { left: Math.max(0, Math.round(left)), top: Math.max(0, Math.round(top)) };
+  };
+
+  const startCanvasDrag = () => {
+    pushHistory();
+    canvasBase.current = clone(docRef.current);
+    setCanvasDrag({ anchor: measureAnchor(), modifiers: { shift: false, ctrl: false } });
+  };
+
+  const resizeCanvas = ({ width, height, scaleBoxes, modifiers }) => {
+    const base = canvasBase.current;
+    if (!base) return;
+    setDoc(scaleDoc(base, { width, height }, scaleBoxes ? 'axis' : 'none'));
+    setCanvasDrag((cur) => (cur ? { ...cur, modifiers: { ...modifiers } } : cur));
+  };
+
+  const endCanvasDrag = () => {
+    canvasBase.current = null;
+    setCanvasDrag(null);
   };
 
   /** 右侧「倍率」：只在输出时放大，画布本身不变 */
@@ -546,6 +582,16 @@ function Editor({ node, onClose, initial }) {
     `}
   >
     <div class="ml-stage-wrap" ref=${wrapRef}>
+      <div class="ml-ratio-chip" title="拖动画布右边 / 下边 / 右下角可以改尺寸">
+        <b>${doc.width} × ${doc.height}</b>
+        <span class="ml-ratio">${reduceRatio(doc.width, doc.height)}</span>
+        ${dragging
+          ? html`<span class="ml-ratio-mod">
+              ${canvasDrag?.modifiers?.shift ? '锁比例' : ''}
+              ${canvasDrag?.modifiers?.ctrl ? '缩放 box' : ''}
+            </span>`
+          : null}
+      </div>
       <div
         class="ml-stage"
         ref=${stageRef}
@@ -563,6 +609,7 @@ function Editor({ node, onClose, initial }) {
           showBoxes
           showGrid=${showGrid}
           selection=${selection}
+          paperAnchor=${canvasDrag?.anchor || null}
           onSelect=${(next, meta) => {
             setSelection(next);
             setPopSuppressed(Boolean(meta?.shift));
@@ -576,6 +623,9 @@ function Editor({ node, onClose, initial }) {
             }));
           }}
           onCommit=${() => {}}
+          onCanvasBegin=${startCanvasDrag}
+          onCanvasResize=${resizeCanvas}
+          onCanvasEnd=${endCanvasDrag}
         />
       </div>
 
@@ -636,9 +686,10 @@ function Editor({ node, onClose, initial }) {
         <span><b>Ctrl</b>滚轮 缩放</span>
         <span><b>Shift</b>点击 多选</span>
         <span><b>Alt</b>点击 穿透</span>
+        <span><b>拖画布边</b> 改尺寸（Shift 锁比例 · Ctrl 缩放 box）</span>
         <span><b>Ctrl+Z</b> 撤销</span>
         <span><b>Del</b> 删除</span>
-        <span class="ml-count">${doc.items.length} 个 box · 画布 ${doc.width} × ${doc.height}</span>
+        <span class="ml-count">${doc.items.length} 个 box</span>
       </div>
     </div>
 
@@ -685,11 +736,7 @@ function Editor({ node, onClose, initial }) {
       />
 
       <div class="ml-side-block">
-        <div class="ml-size-row">
-          <span class="ml-size">${doc.width} × ${doc.height}</span>
-          <button class="ml-btn sm" onClick=${() => setSizeOpen(true)}>修改画布</button>
-        </div>
-        <span class="ml-hint">输出时 width / height 会一起给出来</span>
+        <span class="ml-hint">输出时 width / height 会一起给出来；改画布拖右边 / 下边 / 右下角</span>
 
         <div class="ml-scale-row">
           <span class="ml-label">输出倍率</span>
@@ -765,9 +812,6 @@ function Editor({ node, onClose, initial }) {
         />`
       : null}
 
-    ${sizeOpen
-      ? html`<${SizeDialog} doc=${doc} onApply=${applySize} onClose=${() => setSizeOpen(false)} />`
-      : null}
     ${importOpen
       ? html`<${ImportDialog} doc=${doc} onApply=${applyImport} onClose=${() => setImportOpen(false)} />`
       : null}

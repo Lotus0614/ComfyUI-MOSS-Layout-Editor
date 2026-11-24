@@ -207,6 +207,15 @@ def scale_half():
     assert all(abs(a - b) <= 1 for a, b in zip(after, expect)), (after, expect)
 
 
+def canvas_on_32_grid():
+    """前端的画布现在是 32 的倍数（拖拽 / 导入都会对齐），后端要原样透传。"""
+    original = layout()
+    text, width, height = Node.execute(wrap(original, 1216, 688)).result
+    assert (width, height) == (1216, 688), (width, height)
+    assert text == original
+
+
+check("画布 1216×688（32 的倍数）原样透传", canvas_on_32_grid)
 check("输出倍率 2：尺寸和坐标一起放大", scale_doubles)
 check("倍率 1：原样输出，连字符串都不变", scale_one_is_passthrough)
 check("输出倍率 0.5：尺寸和坐标一起缩小", scale_half)

@@ -8,13 +8,17 @@
 //   Alt + 点击    在被压住的一摞里往下穿一层
 //   普通点击      选中最上面那个；点已选中的保持整组
 //   8 个手柄      单选框时出现，拖拽改尺寸
+//   右下 3 个手柄 拖它改画布大小（32 网格；Shift 锁比例，Ctrl 连 box 一起缩放）
 //   Ctrl + 滚轮   缩放（由外层接管）
 
 import { html, useRef, useState, useEffect } from './vendor-blend.mjs';
-import { labelColor } from './doc.js';
+import { labelColor, resolveRatioSize } from './doc.js';
 
 const MIN_SIZE = 40;
 const SNAP = 6;
+
+/** 画布尺寸拖拽的网格：固定 32，跟「视图」里的网格设置无关 */
+export const CANVAS_GRID = 32;
 
 /** 画布外留的一圈：框跑出画布也照样画出来，不被 SVG 裁掉 */
 export const CANVAS_PAD = 96;
@@ -76,16 +80,22 @@ export default function LayoutCanvas({
   showBoxes = true,
   showGrid = true,
   selection,
+  paperAnchor = null,
   onSelect,
   onBegin,
   onChange,
   onCommit,
+  onCanvasBegin,
+  onCanvasResize,
+  onCanvasEnd,
 }) {
   const W = doc.width;
   const H = doc.height;
   const svgRef = useRef(null);
   const dragRef = useRef(null);
+  const canvasDragRef = useRef(null);
   const [guides, setGuides] = useState([]);
+  const [canvasDragging, setCanvasDragging] = useState(false);
 
   // 可视范围 = 画布 + 一圈留白 + 所有跑到外面的框。
   // 这样框拖出画布也不会被 SVG 视口裁掉，仍然能看到、能拖回来。
@@ -271,6 +281,73 @@ export default function LayoutCanvas({
 
   useEffect(() => () => window.removeEventListener('pointermove', onMove), []);
 
+  // ---------------------------------------------------------------- 画布尺寸
+  //
+  // 只给右边 / 下边 / 右下角：画布原点是左上角的 (0,0)，
+  // 往左上扩尺寸得给数据模型加原点偏移，不在这次范围内。
+  // 全程用「按下的那一刻」的 scale 和尺寸算，缩放/居中一变也不会跑偏。
+
+  function beginCanvasResize(event, mode) {
+    if (event.button !== 0) return;
+    event.stopPropagation();
+    canvasDragRef.current = {
+      mode,
+      start: { x: event.clientX, y: event.clientY },
+      base: { width: W, height: H },
+      scale: Number(scale) || 1,
+      moved: false,
+      modifiers: { shift: Boolean(event.shiftKey), ctrl: Boolean(event.ctrlKey || event.metaKey) },
+    };
+    onCanvasBegin?.();
+    setCanvasDragging(true);
+    window.addEventListener('pointermove', onCanvasMove);
+    window.addEventListener('pointerup', onCanvasUp, { once: true });
+    window.addEventListener('pointercancel', onCanvasUp, { once: true });
+  }
+
+  function onCanvasMove(event) {
+    const drag = canvasDragRef.current;
+    if (!drag) return;
+    const step = (value) => Math.max(CANVAS_GRID, Math.round(value / CANVAS_GRID) * CANVAS_GRID);
+    const dx = (event.clientX - drag.start.x) / drag.scale;
+    const dy = (event.clientY - drag.start.y) / drag.scale;
+    const targetW = drag.mode.includes('e') ? drag.base.width + dx : drag.base.width;
+    const targetH = drag.mode.includes('s') ? drag.base.height + dy : drag.base.height;
+
+    let width = drag.mode.includes('e') ? step(targetW) : drag.base.width;
+    let height = drag.mode.includes('s') ? step(targetH) : drag.base.height;
+    const shift = Boolean(event.shiftKey);
+    const ctrl = Boolean(event.ctrlKey || event.metaKey);
+    if (shift) {
+      const locked = resolveRatioSize(drag.base.width, drag.base.height, targetW, targetH);
+      width = locked.width;
+      height = locked.height;
+    }
+
+    drag.moved = true;
+    drag.modifiers = { shift, ctrl };
+    onCanvasResize?.({ width, height, scaleBoxes: ctrl, modifiers: drag.modifiers });
+  }
+
+  function onCanvasUp() {
+    const drag = canvasDragRef.current;
+    window.removeEventListener('pointermove', onCanvasMove);
+    window.removeEventListener('pointerup', onCanvasUp);
+    window.removeEventListener('pointercancel', onCanvasUp);
+    canvasDragRef.current = null;
+    setCanvasDragging(false);
+    if (drag) onCanvasEnd?.();
+  }
+
+  useEffect(
+    () => () => {
+      window.removeEventListener('pointermove', onCanvasMove);
+      window.removeEventListener('pointerup', onCanvasUp);
+      window.removeEventListener('pointercancel', onCanvasUp);
+    },
+    []
+  );
+
   const handles = (bbox) => {
     const [x1, y1, x2, y2] = bbox;
     const mx = (x1 + x2) / 2;
@@ -291,13 +368,25 @@ export default function LayoutCanvas({
   const primaryId = selection?.id || selIds[selIds.length - 1] || null;
   const selectedItem = primaryId ? doc.items.find((it) => it.id === primaryId) : null;
 
+  // 拖画布尺寸时网格固定 32，其余时候跟着「视图」里的设置
+  const gridStep = canvasDragging ? CANVAS_GRID : grid;
   const gridLines = [];
-  if (showGrid && grid >= 8 && scale * grid >= 6) {
-    for (let x = grid; x < W; x += grid) gridLines.push({ x1: x, y1: 0, x2: x, y2: H });
-    for (let y = grid; y < H; y += grid) gridLines.push({ x1: 0, y1: y, x2: W, y2: y, horizontal: true });
+  if (showGrid && gridStep >= 8 && scale * gridStep >= 6) {
+    for (let x = gridStep; x < W; x += gridStep) gridLines.push({ x1: x, y1: 0, x2: x, y2: H });
+    for (let y = gridStep; y < H; y += gridStep) gridLines.push({ x1: 0, y1: y, x2: W, y2: y, horizontal: true });
   }
 
-  return html`<div class="ml-paper" style=${`width:${viewW * scale}px;height:${viewH * scale}px`}>
+  // 拖画布时把纸面的左/上边钉住（覆盖 margin:auto），
+  // 画布只往右下长，指针才能 1:1 跟手。
+  const anchor = paperAnchor ? `;margin-left:${paperAnchor.left}px;margin-top:${paperAnchor.top}px` : "";
+  const canvasHandles = [
+    ['e', W, H / 2],
+    ['s', W / 2, H],
+    ['se', W, H],
+  ];
+  const grab = 18 / Math.max(0.05, scale);
+
+  return html`<div class="ml-paper" style=${`width:${viewW * scale}px;height:${viewH * scale}px${anchor}`}>
     <svg
       ref=${svgRef}
       viewBox=${`${vx1} ${vy1} ${viewW} ${viewH}`}
@@ -306,7 +395,7 @@ export default function LayoutCanvas({
       onPointerDown=${onCanvasDown}
     >
       <rect class="ml-canvas-bg" x="0" y="0" width=${W} height=${H} fill="#ffffff" />
-      <rect class="ml-canvas-edge" x="0" y="0" width=${W} height=${H} />
+      <rect class=${`ml-canvas-edge${canvasDragging ? ' dragging' : ''}`} x="0" y="0" width=${W} height=${H} />
 
       ${gridLines.length
         ? html`<g class="ml-grid">${gridLines.map((g) => html`<line x1=${g.x1} y1=${g.y1} x2=${g.x2} y2=${g.y2} />`)}</g>`
@@ -346,6 +435,18 @@ export default function LayoutCanvas({
               />`
           )
         : null}
+
+      ${canvasHandles.map(
+        ([mode, x, y]) =>
+          html`<rect
+            class=${`ml-canvas-handle ${mode}`}
+            x=${x - grab / 2}
+            y=${y - grab / 2}
+            width=${grab}
+            height=${grab}
+            onPointerDown=${(e) => beginCanvasResize(e, mode)}
+          />`
+      )}
     </svg>
   </div>`;
 }

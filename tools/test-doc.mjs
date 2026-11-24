@@ -3,14 +3,17 @@
 import assert from 'node:assert/strict';
 
 import {
+  alignCanvas,
   alignSize,
   buildLayout,
   emptyDoc,
+  fitDocToContent,
   fromMoss,
   normalizePalette,
   outputSize,
   parseLayout,
-  resolveSize,
+  reduceRatio,
+  resolveRatioSize,
   scaleDoc,
   toMoss,
   validateDoc,
@@ -53,6 +56,88 @@ test('宽高对齐到 16 的倍数', () => {
   assert.equal(alignSize(1024), 1024);
   assert.equal(alignSize(3), 16);
   assert.equal(alignSize(0), 16);
+});
+
+test('画布尺寸对齐到 32 的倍数，最小 32', () => {
+  assert.equal(alignCanvas(1000), 1024);
+  assert.equal(alignCanvas(1024), 1024);
+  assert.equal(alignCanvas(1200), 1216);
+  assert.equal(alignCanvas(31), 32);
+  assert.equal(alignCanvas(0), 32);
+  assert.equal(alignCanvas(-5), 32);
+});
+
+test('宽高比约分到最简', () => {
+  assert.equal(reduceRatio(1024, 1024), '1:1');
+  assert.equal(reduceRatio(1920, 1080), '16:9');
+  assert.equal(reduceRatio(800, 608), '25:19');
+  assert.equal(reduceRatio(0, 0), '1:1');
+});
+
+test('Shift 锁比例：主边吸 32，另一边按比例（16 对齐）', () => {
+  // 16:9 的画布，只拖宽：宽吸到 1216，高 = 1216 / (1024/576) = 684 → 688
+  const wide = resolveRatioSize(1024, 576, 1216, 576);
+  assert.equal(wide.width, 1216);
+  assert.equal(wide.height % 16, 0, `高要 16 对齐，收到 ${wide.height}`);
+  assert.ok(Math.abs(wide.width / wide.height - 1024 / 576) < 0.02, `${wide.width}×${wide.height}`);
+
+  // 只拖高：高吸 32，宽按比例
+  const tall = resolveRatioSize(1024, 576, 1024, 700);
+  assert.equal(tall.height, 704);
+  assert.ok(Math.abs(tall.width / tall.height - 1024 / 576) < 0.02, `${tall.width}×${tall.height}`);
+
+  // 正方形：两边一致
+  const square = resolveRatioSize(1024, 1024, 640, 800);
+  assert.deepEqual(square, { width: 640, height: 640 });
+
+  // 拖得太小也夹到 32
+  const tiny = resolveRatioSize(1024, 1024, 10, 10);
+  assert.deepEqual(tiny, { width: 32, height: 32 });
+});
+
+// ---------------------------------------------------------------- 导入自动定尺寸
+
+test('按 box 自动定画布：对齐 32、内容居中、全部落在画布内', () => {
+  const doc = {
+    width: 1024,
+    height: 1024,
+    summary: { caption: 'x', meta: [], canvas: 'single' },
+    items: [
+      { id: 'a', label: 'object', caption: 'c', text: '', tags: [], bbox: [100, 200, 500, 800] },
+      { id: 'b', label: 'object', caption: 'c', text: '', tags: [], bbox: [120, 220, 480, 780] },
+    ],
+  };
+  const next = fitDocToContent(doc);
+  assert.equal(next.width, 416, `画布宽要 32 对齐，收到 ${next.width}`);
+  assert.equal(next.height, 608, `画布高要 32 对齐，收到 ${next.height}`);
+  for (const item of next.items) {
+    assert.ok(item.bbox[0] >= 0 && item.bbox[1] >= 0, `左上越界 ${item.bbox}`);
+    assert.ok(item.bbox[2] <= next.width && item.bbox[3] <= next.height, `右下越界 ${item.bbox}`);
+  }
+  // 内容居中：左右 / 上下留白相等
+  const xs = next.items.map((it) => it.bbox[0]);
+  const ys = next.items.map((it) => it.bbox[1]);
+  assert.equal(Math.min(...xs), 8);
+  assert.equal(Math.min(...ys), 4);
+});
+
+test('没有 box 时只把现有尺寸对齐', () => {
+  const doc = { width: 1000, height: 1000, summary: { caption: '', meta: [], canvas: 'single' }, items: [] };
+  assert.deepEqual(fitDocToContent(doc).width, 1024);
+});
+
+test('导入时声明的宽高原样读进来（对齐交给调用方）', () => {
+  const draft = {
+    width: 1000,
+    height: 1000,
+    bbox_coord_space: 'abs',
+    bbox_format: 'xyxy',
+    summary: { caption: 'draft', canvas: 'single' },
+    items: [{ label: 'object', caption: 'box', bbox: [10, 20, 110, 220] }],
+  };
+  const { doc } = parseLayout(JSON.stringify(draft));
+  assert.equal(doc.width, 1000);
+  assert.equal(alignCanvas(doc.width), 1024);
 });
 
 // ---------------------------------------------------------------- 输出
@@ -189,41 +274,15 @@ test('text 项缺 text 是 error，越界是 warn', () => {
   assert.equal(list.some((one) => one.level === 'warn' && /超出画布/.test(one.message)), true);
 });
 
-// ---------------------------------------------------------------- 分辨率
-
-test('分辨率算法跟官方 ResolutionSelector 一致', () => {
-  const cases = [
-    [{ ratio: '1:1 (Square)', megapixels: 1, multiple: 16 }, 1024, 1024],
-    [{ ratio: '16:9 (Widescreen)', megapixels: 1, multiple: 16 }, 1360, 768],
-    [{ ratio: '9:16 (Portrait Widescreen)', megapixels: 1, multiple: 16 }, 768, 1360],
-    [{ ratio: '2:3 (Portrait Photo)', megapixels: 1, multiple: 16 }, 832, 1248],
-    [{ ratio: '4:3 (Standard)', megapixels: 2, multiple: 16 }, 1680, 1248],
-    [{ ratio: '21:9 (Ultrawide)', megapixels: 1, multiple: 16 }, 1568, 672],
-    [{ ratio: '3:4 (Portrait Standard)', megapixels: 0.5, multiple: 8 }, 624, 840],
-  ];
-  for (const [input, wantW, wantH] of cases) {
-    const got = resolveSize(input);
-    assert.equal(`${got.width}×${got.height}`, `${wantW}×${wantH}`, JSON.stringify(input));
-  }
-});
-
 // ---------------------------------------------------------------- 缩放
 
-test('按轴缩放：x、y 各用各的倍率（目标尺寸先对齐到 16）', () => {
+test('按住 Ctrl 拖画布：x、y 各用各的倍率，尺寸不再二次对齐', () => {
   const doc = { ...sampleDoc(), width: 1000, height: 1000 };
   const next = scaleDoc(doc, { width: 2000, height: 500 }, 'axis');
   assert.equal(next.width, 2000);
-  assert.equal(next.height, 512, '500 会先对齐成 512');
-  // sx = 2，sy = 0.512
-  assert.deepEqual(next.items[0].bbox, [352, 115, 1600, 442]);
-});
-
-test('等比缩放：保持形状，绕画布中心', () => {
-  const doc = { width: 1000, height: 1000, summary: { caption: 'x', meta: [], canvas: 'single' },
-    items: [{ id: 'a', label: 'object', caption: 'c', text: '', tags: [], bbox: [400, 400, 600, 600] }] };
-  const next = scaleDoc(doc, { width: 2000, height: 2000 }, 'uniform');
-  // s = 2，中心 (500,500) → (1000,1000)：框从 ±100 变成 ±200
-  assert.deepEqual(next.items[0].bbox, [800, 800, 1200, 1200]);
+  assert.equal(next.height, 500, '500 不该被顶成 512');
+  // sx = 2，sy = 0.5
+  assert.deepEqual(next.items[0].bbox, [352, 112, 1600, 432]);
 });
 
 test('不缩放：只改画布', () => {
@@ -231,6 +290,15 @@ test('不缩放：只改画布', () => {
   const next = scaleDoc(doc, { width: 2000, height: 2000 }, 'none');
   assert.equal(next.width, 2000);
   assert.deepEqual(next.items[0].bbox, doc.items[0].bbox);
+});
+
+test('中心原点 JSON 没有宽高时，自动定尺寸与传入的 fallback 无关', () => {
+  const text = buildLayout(sampleDoc());
+  const fitA = fitDocToContent(parseLayout(text, { width: 1024, height: 1024 }).doc);
+  const fitB = fitDocToContent(parseLayout(text, { width: 800, height: 600 }).doc);
+  assert.equal(fitA.width, fitB.width);
+  assert.equal(fitA.height, fitB.height);
+  assert.deepEqual(fitA.items.map((it) => it.bbox), fitB.items.map((it) => it.bbox));
 });
 
 

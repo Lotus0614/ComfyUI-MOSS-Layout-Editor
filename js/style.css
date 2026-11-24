@@ -162,30 +162,44 @@
   border-radius: 4px;
 }
 
-.ml-divider {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 14px 0 8px;
-  font-size: 11px;
-  opacity: 0.55;
-}
-.ml-divider::before,
-.ml-divider::after {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: var(--border-color, #3a3f4b);
-}
-
 /* ---------------------------------------------------------------- 编辑器布局 */
 
 .ml-stage-wrap {
+  position: relative;
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   background: var(--comfy-input-bg, #16181d);
+}
+
+/* 左上角常驻的「画布 宽 × 高 · 比例」，拖画布时顺手看数 */
+.ml-ratio-chip {
+  position: absolute;
+  left: 10px;
+  top: 8px;
+  z-index: 5;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 10px;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  color: var(--fg-color, #d8dbe2);
+  background: rgba(16, 18, 22, 0.82);
+  border: 1px solid var(--border-color, #3f4552);
+  border-radius: 999px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  user-select: none;
+}
+.ml-ratio-chip b { font-weight: 600; }
+.ml-ratio-chip .ml-ratio { opacity: 0.6; }
+.ml-ratio-chip .ml-ratio-mod {
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: 11px;
+  color: #ffd479;
+  white-space: pre;
 }
 
 .ml-stage {
@@ -222,6 +236,11 @@
   stroke-width: 1.5;
   stroke-dasharray: 8 6;
   pointer-events: none;
+}
+.ml-canvas-edge.dragging {
+  stroke: #3b82f6;
+  stroke-dasharray: none;
+  opacity: 0.9;
 }
 
 /* ---------------------------------------------------------------- 画布元素 */
@@ -262,6 +281,17 @@
 }
 .ml-handle.n, .ml-handle.s { cursor: ns-resize; }
 .ml-handle.e, .ml-handle.w { cursor: ew-resize; }
+
+/* 画布尺寸手柄：画在 box 之上，永远能拖（边长按屏幕像素换算过） */
+.ml-canvas-handle {
+  fill: rgba(255, 255, 255, 0.92);
+  stroke: #3b82f6;
+  stroke-width: 2;
+  cursor: ew-resize;
+}
+.ml-canvas-handle.s { cursor: ns-resize; }
+.ml-canvas-handle.se { cursor: nwse-resize; }
+.ml-canvas-handle:hover { fill: #dbeafe; }
 
 .ml-guide {
   stroke: #3b82f6;
@@ -377,20 +407,7 @@
   gap: 4px;
 }
 
-.ml-size-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.ml-size {
-  font-family: ui-monospace, monospace;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-/* 倍率快捷缩放：一个数字 + 应用 */
+/* 倍率快捷缩放：一个数字 + 单位 */
 .ml-scale-row {
   display: flex;
   align-items: center;
@@ -583,37 +600,23 @@
 }
 .ml-swatch-x:hover { background: #c0392b; }
 
-/* ---------------------------------------------------------------- 尺寸弹窗 */
+/* ---------------------------------------------------------------- 导入弹窗 */
 
-.ml-size-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
-.ml-size-grid.three { grid-template-columns: 1.3fr 1fr 0.9fr; }
-
-/* 窄弹窗里三个并排太挤，让「对齐」独占一行 */
-.ml-modal.narrow .ml-size-grid.three { grid-template-columns: 1fr 1fr; }
-.ml-modal.narrow .ml-size-grid.three > .ml-field:last-child { grid-column: 1 / -1; }
-
-.ml-calc-row {
+.ml-import-size {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 10px;
   padding: 8px 10px;
+  font-size: 12px;
   border-radius: 6px;
   background: rgba(255, 255, 255, 0.04);
 }
-.ml-calc { font-size: 12px; opacity: 0.8; }
-.ml-calc b { font-family: ui-monospace, monospace; opacity: 1; }
-
-.ml-preview {
-  margin: 6px 0 0;
+.ml-import-size .ml-import-note {
   font-size: 11px;
-  opacity: 0.6;
-  line-height: 1.6;
+  opacity: 0.62;
+  line-height: 1.5;
 }
 
 /* ---------------------------------------------------------------- 提示条 */
